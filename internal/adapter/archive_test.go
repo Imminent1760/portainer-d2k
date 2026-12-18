@@ -3,6 +3,7 @@ package adapter
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -217,5 +218,43 @@ func TestReadArchiveStopsAtTheTotalLimit(t *testing.T) {
 	}
 	if n := <-written; n > 4 {
 		t.Errorf("read %d entries of 512 KiB before refusing, want it to stop past 1 MiB", n)
+	}
+}
+
+func TestArchiveRejectsEntryAndPathLimits(t *testing.T) {
+	entries := make([]file, maxArchiveEntries+1)
+	for i := range entries {
+		entries[i] = file{name: fmt.Sprintf("dir-%d/", i), kind: tar.TypeDir}
+	}
+	if _, err := readArchive("/", archive(t, entries...)); !errdefs.IsInvalidParameter(err) {
+		t.Fatalf("unbounded directory entries accepted: %v", err)
+	}
+	if _, err := readArchive("/", archive(t, file{name: strings.Repeat("a", maxArchivePath+1)})); !errdefs.IsInvalidParameter(err) {
+		t.Fatalf("oversized path accepted: %v", err)
+	}
+}
+
+func TestArchiveRejectsExpandedMetadataLimit(t *testing.T) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	tw := tar.NewWriter(gz)
+	// PAX metadata does not count as file content or as a returned tar entry.
+	for i := range 12 {
+		h := &tar.Header{Name: fmt.Sprintf("dir-%d/", i), Typeflag: tar.TypeDir, Mode: 0o755, PAXRecords: map[string]string{"d2k.metadata": strings.Repeat("x", 512<<10)}}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if compressed.Len() > maxArchiveBytes {
+		t.Fatal("fixture did not exercise compressed expansion")
+	}
+	if _, err := readArchive("/", &compressed); !errdefs.IsInvalidParameter(err) {
+		t.Fatalf("expanded metadata limit not enforced: %v", err)
 	}
 }

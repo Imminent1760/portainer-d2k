@@ -26,7 +26,14 @@ import (
 
 // maxCopiedBytes is the most a container's copied files may hold in total:
 // the size limit of the Kubernetes Secret that stores them.
-const maxCopiedBytes = 1 << 20
+const (
+	maxCopiedBytes    = 1 << 20
+	maxArchiveBytes   = 4 << 20
+	maxArchiveEntries = 1024
+	maxArchivePath    = 4096
+)
+
+var errArchiveTooLarge = errdefs.InvalidParameter(fmt.Errorf("archive exceeds d2k's 4 MiB stream, 1024 entry or 4096 byte path limit"))
 
 var errCopiedTooLarge = errdefs.InvalidParameter(fmt.Errorf("files copied into a container are limited to 1 MiB in total by d2k (the size of a Kubernetes Secret)"))
 
@@ -99,7 +106,9 @@ func (f copiedFile) key() string {
 // gzip-compressed, as the Engine API allows. Directories are implied by the
 // files' paths; other entries cannot be stored in a Secret.
 func readArchive(dir string, archive io.Reader) ([]copiedFile, error) {
-	r := bufio.NewReader(archive)
+	// Bound both wire bytes and expanded tar bytes, including hidden PAX metadata.
+	wire := &io.LimitedReader{R: archive, N: maxArchiveBytes + 1}
+	r := bufio.NewReader(wire)
 	if magic, _ := r.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		gz, err := gzip.NewReader(r)
 		if err != nil {
@@ -111,21 +120,34 @@ func readArchive(dir string, archive io.Reader) ([]copiedFile, error) {
 		archive = r
 	}
 
+	if len(dir) > maxArchivePath {
+		return nil, errArchiveTooLarge
+	}
+	expanded := &io.LimitedReader{R: archive, N: maxArchiveBytes + 1}
 	dir = path.Clean("/" + dir)
 	var files []copiedFile
 	// The files are held in memory until they are stored: they are refused
 	// as soon as they hold more than d2k can store, as they are read.
 	total := 0
-	tr := tar.NewReader(archive)
-	for {
+	tr := tar.NewReader(expanded)
+	for entries := 0; ; entries++ {
 		h, err := tr.Next()
+		if wire.N == 0 || expanded.N == 0 {
+			return nil, errArchiveTooLarge
+		}
 		if errors.Is(err, io.EOF) {
 			return files, nil
 		}
 		if err != nil {
 			return nil, errdefs.InvalidParameter(fmt.Errorf("invalid archive: %w", err))
 		}
+		if entries >= maxArchiveEntries || len(h.Name) > maxArchivePath {
+			return nil, errArchiveTooLarge
+		}
 		target := path.Join(dir, h.Name)
+		if len(target) > maxArchivePath {
+			return nil, errArchiveTooLarge
+		}
 		if !strings.HasPrefix(path.Join(dir, h.Name, "x"), strings.TrimSuffix(dir, "/")+"/") {
 			return nil, errdefs.InvalidParameter(fmt.Errorf("invalid archive: %q is outside %s", h.Name, dir))
 		}
@@ -139,6 +161,9 @@ func readArchive(dir string, archive io.Reader) ([]copiedFile, error) {
 		content, err := io.ReadAll(io.LimitReader(tr, int64(maxCopiedBytes-total+1)))
 		if err != nil {
 			return nil, errdefs.InvalidParameter(fmt.Errorf("invalid archive: %w", err))
+		}
+		if wire.N == 0 || expanded.N == 0 {
+			return nil, errArchiveTooLarge
 		}
 		if total += len(content); total > maxCopiedBytes {
 			return nil, errCopiedTooLarge
@@ -182,6 +207,9 @@ func (a *KubernetesDockerAdapter) storeCopiedFiles(ctx context.Context, d *appsv
 		size := 0
 		for _, v := range secret.Data {
 			size += len(v)
+		}
+		if len(secret.Data) > maxArchiveEntries {
+			return errArchiveTooLarge
 		}
 		if size > maxCopiedBytes {
 			return errCopiedTooLarge

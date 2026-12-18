@@ -261,6 +261,16 @@ func (h *Handler) PutArchive(w http.ResponseWriter, r *http.Request) {
 		httputils.WriteErrorFrom(w, errdefs.InvalidParameter(errors.New("path is required")))
 		return
 	}
+	// Archive uploads are bounded separately from long-lived logs and exec.
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		httputils.WriteErrorFrom(w, err)
+		return
+	}
+	defer func() {
+		_ = r.Body.Close()
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 	if err := h.adapter.CopyToContainer(r.Context(), r.PathValue("id"), dir, r.Body); err != nil {
 		log.Error().Str("context", "ContainersAPI").Str("id", r.PathValue("id")).Err(err).Msg("CopyToContainer failed")
 		httputils.WriteErrorFrom(w, err)
