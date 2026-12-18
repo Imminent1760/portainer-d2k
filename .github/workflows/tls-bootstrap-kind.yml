@@ -1,10 +1,15 @@
-name: TLS bootstrap Kubernetes regression
+name: Upstream hardening Kubernetes regression
 on:
   push:
     branches:
       - feature/upstream-hardening-1.3.1
     paths:
       - 'internal/adapter/tls*.go'
+      - 'internal/adapter/volume*.go'
+      - 'internal/server/**'
+      - 'cmd/**'
+      - 'deploy/**'
+      - 'test/e2e/tls-projection.sh'
       - '.github/workflows/tls-bootstrap-kind.yml'
   workflow_dispatch:
 permissions:
@@ -12,7 +17,7 @@ permissions:
 jobs:
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
@@ -30,3 +35,14 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveTLSBootstrapConcurrentRecovery$' -v -count=1 -timeout 5m
+      - name: Fenced PVC deletion against the real API
+        env:
+          D2K_LIVE_TLS: "1"
+        run: |
+          export KUBECONFIG="$HOME/.kube/config"
+          go test -tags livek8s ./internal/adapter -run '^TestLiveVolumeDeleteRejectsChangedRevision$' -v -count=1 -timeout 5m
+      - name: Actual daemon first-start projection and rotation
+        env:
+          CLUSTER: d2k-tls
+          D2K_DISPOSABLE_KIND: "1"
+        run: bash test/e2e/tls-projection.sh

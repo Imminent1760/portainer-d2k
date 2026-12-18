@@ -151,11 +151,11 @@ func serve() {
 	// still pending. Check the API before opening a listener in the default
 	// projected volume configuration.
 	if !cfg.Insecure && serverCfg.CertPEM == nil && defaultProjection {
-		material, recovered, err := a.RecoverMountedTLS(ctx, cfg.TLSSANs)
+		material, _, err := a.RecoverMountedTLS(ctx, cfg.TLSSANs)
 		if err != nil {
 			log.Fatal().Err(err).Msg("Unable to recover pending mounted TLS material")
 		}
-		if recovered {
+		if material.Cert != nil {
 			serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
 		}
 	}
