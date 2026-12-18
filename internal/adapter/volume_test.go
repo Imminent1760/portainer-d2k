@@ -12,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/portainer/d2k/internal/errdefs"
 )
@@ -276,5 +278,52 @@ func TestCreateVolumeConcurrentlyWhileOldOneIsTerminating(t *testing.T) {
 		if err != nil {
 			t.Errorf("create %d once the old PVC is gone = %v, want the volume", i, err)
 		}
+	}
+}
+
+func TestRemoveVolumeUsesObservedPVCIdentity(t *testing.T) {
+	ctx := context.Background()
+	a, client := newTestAdapter(t)
+	if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: "data"}); err != nil {
+		t.Fatal(err)
+	}
+	pvc, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "data", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvc.ResourceVersion = "42"
+	if _, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	client.PrependReactor("delete", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		seen = true
+		opts := action.(k8stesting.DeleteAction).GetDeleteOptions()
+		if opts.Preconditions == nil || opts.Preconditions.UID == nil || *opts.Preconditions.UID != pvc.UID || opts.Preconditions.ResourceVersion == nil || *opts.Preconditions.ResourceVersion != "42" {
+			t.Fatalf("unfenced PVC deletion: %+v", opts)
+		}
+		return false, nil, nil
+	})
+	if err := a.RemoveVolume(ctx, "data"); err != nil || !seen {
+		t.Fatalf("expected fenced delete: %v", err)
+	}
+}
+
+func TestRemoveVolumeRefusesNativePodReference(t *testing.T) {
+	ctx := context.Background()
+	a, client := newTestAdapter(t, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "native", Namespace: testNamespace},
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+		}}}},
+	})
+	if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: "data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveVolume(ctx, "data"); !errdefs.IsConflict(err) {
+		t.Fatalf("native Pod reference not protected: %v", err)
+	}
+	if _, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "data", metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
 	}
 }

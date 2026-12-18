@@ -297,6 +297,14 @@ func (a *KubernetesDockerAdapter) ReferencedVolumes(ctx context.Context) (map[st
 
 // InspectVolume implements docker volume inspect.
 func (a *KubernetesDockerAdapter) InspectVolume(ctx context.Context, name string) (*volume.Volume, error) {
+	pvc, err := a.volumeClaim(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return pvcToVolume(*pvc), nil
+}
+
+func (a *KubernetesDockerAdapter) volumeClaim(ctx context.Context, name string) (*corev1.PersistentVolumeClaim, error) {
 	notFound := errdefs.NotFound(fmt.Errorf("no such volume: %s", name))
 	pvc, err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Get(ctx, sanitiseResourceName(name), metav1.GetOptions{})
 	if errors.IsNotFound(err) {
@@ -313,15 +321,16 @@ func (a *KubernetesDockerAdapter) InspectVolume(ctx context.Context, name string
 		return nil, notFound
 	}
 
-	return pvcToVolume(*pvc), nil
+	return pvc, nil
 }
 
 // RemoveVolume implements docker volume rm.
 func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string) error {
-	if _, err := a.InspectVolume(ctx, name); err != nil {
+	pvc, err := a.volumeClaim(ctx, name)
+	if err != nil {
 		return err
 	}
-	claim := sanitiseResourceName(name)
+	claim := pvc.Name
 
 	// As in Docker, a volume a container uses, even a stopped one, stays.
 	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
@@ -336,11 +345,27 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 			users = append(users, containerID(d.UID))
 		}
 	}
+	// A native Pod may use the claim even without a Deployment.
+	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1ListOptions())
+	if err != nil {
+		return fmt.Errorf("unable to list pods: %w", err)
+	}
+	for _, p := range pods.Items {
+		if slices.ContainsFunc(p.Spec.Volumes, func(v corev1.Volume) bool {
+			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim
+		}) {
+			users = append(users, p.Name)
+		}
+	}
 	if len(users) > 0 {
 		return errdefs.Conflict(fmt.Errorf("remove %s: volume is in use - [%s]", name, strings.Join(users, ", ")))
 	}
 
-	if err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Delete(ctx, claim, metav1.DeleteOptions{}); err != nil {
+	options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion}}
+	if err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Delete(ctx, claim, options); err != nil {
+		if errors.IsConflict(err) {
+			return errdefs.Conflict(fmt.Errorf("volume %q changed during removal: %w", name, err))
+		}
 		return fmt.Errorf("unable to delete PVC %q: %w", name, err)
 	}
 
