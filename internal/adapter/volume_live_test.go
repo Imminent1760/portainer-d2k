@@ -66,7 +66,7 @@ func TestLiveVolumeDeleteRejectsChangedRevision(t *testing.T) {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			StorageClassName: ptr(""),
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:       corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
 		},
 	}, metav1.CreateOptions{})
 	if err != nil {
