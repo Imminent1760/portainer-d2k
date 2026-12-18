@@ -378,6 +378,38 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context, ownLe
 			snapshot.Plan.Workloads = append(snapshot.Plan.Workloads, d.Name)
 		}
 	}
+	// Project DNS Services are shared by several Deployments, not owned by
+	// a single network token. Validate the actual owners before narrowing
+	// their selector and recording the exact project identity.
+	for _, service := range services.Items {
+		if service.Labels[types.LabelComposeProject] == "" && service.Spec.Selector[types.LabelComposeProject] == "" {
+			continue
+		}
+		var project string
+		for _, owner := range service.OwnerReferences {
+			for _, d := range desired {
+				if d.Name == owner.Name && d.UID == owner.UID {
+					project = recordedLabels(d.ObjectMeta)["com.docker.compose.project"]
+					break
+				}
+			}
+			if project != "" {
+				break
+			}
+		}
+		if service.UID == "" || service.ResourceVersion == "" {
+			return nil, fmt.Errorf("project DNS service %q has no stable identity", service.Name)
+		}
+		if err := validateProjectDNSService(&service, project, desired); err != nil {
+			return nil, err
+		}
+		bound := service.DeepCopy()
+		bindProjectDNSService(bound, project)
+		if !reflect.DeepEqual(bound, &service) {
+			snapshot.Services = append(snapshot.Services, bound)
+			snapshot.Plan.Services = append(snapshot.Plan.Services, service.Name)
+		}
+	}
 	if _, err := compileIsolationPolicies(a.namespace, records, desired, a.isolation.world); err != nil {
 		return nil, err
 	}
