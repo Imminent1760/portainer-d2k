@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -348,5 +349,39 @@ func TestTaskHistoryIsBounded(t *testing.T) {
 	}
 	if slot.TaskHistory[0].ID != "task-3" {
 		t.Fatalf("old task history was not trimmed: %#v", slot.TaskHistory)
+	}
+}
+
+func TestAggregateSwarmHistoryPreservesPendingAndRestartAccounting(t *testing.T) {
+	dep := testSwarmDeployment("web", 1)
+	state := newSwarmHealthLifecycleState(dep)
+	active := state.ensureSlot(1)
+	active.CurrentPodUID = "live"
+	active.RestartHistory = []int64{123, 456}
+	active.Pending = &swarmHealthReplacementIntent{FailedPodUID: "live", FailedTaskID: "failed"}
+	now := time.Now().UTC()
+	for n := 2; n < 800; n++ {
+		slot := state.ensureSlot(n)
+		slot.RestartHistory = []int64{1}
+		appendTaskHistory(slot, swarmHealthTaskRecord{ID: fmt.Sprint(n), UpdatedAt: now.Add(time.Duration(n) * time.Second).Format(time.RFC3339Nano)})
+	}
+	if _, err := boundedSwarmHealthState(state, 1); err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, slot := range state.Slots {
+		total += len(slot.TaskHistory)
+	}
+	if total != swarmTaskHistoryTotalLimit || len(state.Slots) > swarmTaskHistoryTotalLimit+1 || active.Pending == nil || len(active.RestartHistory) != 2 || active.CurrentPodUID != "live" {
+		t.Fatal("aggregate pruning lost active state or retained unbounded history")
+	}
+}
+
+func TestSwarmLifecycleStateRejectsOversizedPendingIntent(t *testing.T) {
+	state := newSwarmHealthLifecycleState(testSwarmDeployment("web", 1))
+	slot := state.ensureSlot(1)
+	slot.Pending = &swarmHealthReplacementIntent{FailedPodUID: "live", KnownPodUIDs: []string{strings.Repeat("x", maxSwarmHealthStateBytes)}}
+	if _, err := boundedSwarmHealthState(state, 1); err == nil || slot.Pending == nil {
+		t.Fatal("oversized destructive intent was silently accepted or discarded")
 	}
 }
