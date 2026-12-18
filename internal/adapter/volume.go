@@ -333,7 +333,7 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 	claim := pvc.Name
 
 	// As in Docker, a volume a container uses, even a stopped one, stays.
-	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("unable to list deployments: %w", err)
 	}
@@ -346,7 +346,7 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 		}
 	}
 	// A native Pod may use the claim even without a Deployment.
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1ListOptions())
+	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("unable to list pods: %w", err)
 	}
