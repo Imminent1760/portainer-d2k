@@ -524,3 +524,7 @@ Additional networking features with no Kubernetes equivalent:
 - `docker swarm init` and `docker swarm leave` return `501 Not Implemented`.
 - Global mode services (`--mode global`) are deployed as replicated with one replica, with a warning in d2k's log only.
 - NFS volumes require `nfs.csi.k8s.io` with a matching StorageClass. Other NFS provisioners are not auto-detected.
+
+### Copied-file snapshot safety
+
+Copied files are committed through a Deployment resource-version update to a new immutable, UID-owned Secret. Existing snapshots are never modified or adopted from another workload. Older snapshots may still be referenced by Pods or ReplicaSets and are retained until Kubernetes garbage-collects the owning Deployment. Namespace quotas therefore also apply to retained snapshots. Identical uploads to an immutable generation are no-ops. Do not run copy and start concurrently: direct-Pod creation and Deployment updates are separate Kubernetes operations, so an already-issued start can use its prior template. A definitive conflict is retried against the current owner; ambiguous responses retain the staged Secret rather than risk deleting live data.
