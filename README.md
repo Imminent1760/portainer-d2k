@@ -524,3 +524,7 @@ Additional networking features with no Kubernetes equivalent:
 - `docker swarm init` and `docker swarm leave` return `501 Not Implemented`.
 - Global mode services (`--mode global`) are deployed as replicated with one replica, with a warning in d2k's log only.
 - NFS volumes require `nfs.csi.k8s.io` with a matching StorageClass. Other NFS provisioners are not auto-detected.
+
+### Health lifecycle bounds
+
+Swarm health lifecycle state retains at most 512 historical tasks per service, with a 900 KiB serialized-state safety budget and reserved space for pending replacement intents. Diagnostic history may be pruned; active slot ownership, restart accounting, and destructive intents are not discarded to meet the limit. Reconciliation fails closed when the required live state cannot fit. A healthy sidecar does not make a crash-looping target container healthy. The controller does not provide strict physical Swarm slot causality for interchangeable ReplicaSet Pods, and restart delay gates readiness, not the actual process launch.

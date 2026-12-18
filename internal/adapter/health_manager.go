@@ -668,7 +668,7 @@ func (a *KubernetesDockerAdapter) healthStateForPod(pod corev1.Pod) *dockcontain
 		return nil
 	}
 	status, ok := containerStatusByName(pod, target)
-	if !ok || status.ContainerID == "" {
+	if !ok || status.ContainerID == "" || status.State.Running == nil {
 		return nil
 	}
 

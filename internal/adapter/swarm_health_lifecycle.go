@@ -1152,7 +1152,7 @@ func boundedSwarmHealthState(state *swarmHealthLifecycleState, desired int) ([]b
 		}
 	}
 	if len(raw)+128*pending > maxSwarmHealthStateBytes {
-		return nil, fmt.Errorf("Swarm lifecycle state exceeds safe ConfigMap capacity; reduce service scale or review restart policy before continuing")
+		return nil, fmt.Errorf("swarm lifecycle state exceeds safe ConfigMap capacity; reduce service scale or review restart policy before continuing")
 	}
 	return raw, nil
 }
