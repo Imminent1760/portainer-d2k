@@ -123,3 +123,22 @@ func TestHealthMutationRequiresLease(t *testing.T) {
 		t.Fatal("empty lease identity bypassed leadership validation")
 	}
 }
+
+func TestHealthStateRejectsCrashLoopTargetWithRunningSidecar(t *testing.T) {
+	a := newHealthcheckTestAdapter()
+	pod := testSwarmPod("web-a", "uid-a", "web", "containerd://old", time.Now())
+	a.healthStates = map[string]*dockerHealthState{
+		string(pod.UID): {ContainerID: "containerd://old", Health: dockcontainer.Health{Status: dockcontainer.Healthy}},
+	}
+	if got := a.healthStateForPod(pod); got == nil || got.Status != dockcontainer.Healthy {
+		t.Fatal("healthy running target not reported")
+	}
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "sidecar", Ready: true, ContainerID: "containerd://sidecar",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	})
+	if got := a.healthStateForPod(pod); got != nil {
+		t.Fatalf("cached health exposed for stopped target while sidecar is running: %+v", got)
+	}
+}
