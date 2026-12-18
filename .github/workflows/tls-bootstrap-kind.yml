@@ -52,12 +52,7 @@ jobs:
           D2K_LIVE_TLS: "1"
         run: |
           export KUBECONFIG="$HOME/.kube/config"
-          go test -tags livek8s ./internal/adapter -run '^TestLiveArchiveSnapshotCommit
-        env:
-          CLUSTER: d2k-tls
-          D2K_DISPOSABLE_KIND: "1"
-        run: bash test/e2e/tls-projection.sh
- -v -count=1 -timeout 5m
+          go test -tags livek8s ./internal/adapter -run '^TestLiveArchiveSnapshotCommit$' -v -count=1 -timeout 5m
       - name: Actual daemon first-start projection and rotation
         env:
           CLUSTER: d2k-tls
