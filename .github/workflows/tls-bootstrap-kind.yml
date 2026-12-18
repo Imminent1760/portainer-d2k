@@ -6,6 +6,12 @@ on:
     paths:
       - 'internal/adapter/tls*.go'
       - 'internal/adapter/volume*.go'
+      - 'internal/adapter/archive*.go'
+      - 'internal/api/exec/**'
+      - 'internal/streams/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Dockerfile'
       - 'internal/server/**'
       - 'cmd/**'
       - 'deploy/**'
@@ -41,6 +47,17 @@ jobs:
         run: |
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveVolumeDeleteRejectsChangedRevision$' -v -count=1 -timeout 5m
+      - name: Immutable archive snapshots against the real API
+        env:
+          D2K_LIVE_TLS: "1"
+        run: |
+          export KUBECONFIG="$HOME/.kube/config"
+          go test -tags livek8s ./internal/adapter -run '^TestLiveArchiveSnapshotCommit
+        env:
+          CLUSTER: d2k-tls
+          D2K_DISPOSABLE_KIND: "1"
+        run: bash test/e2e/tls-projection.sh
+ -v -count=1 -timeout 5m
       - name: Actual daemon first-start projection and rotation
         env:
           CLUSTER: d2k-tls

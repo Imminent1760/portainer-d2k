@@ -2,8 +2,8 @@ package adapter
 
 import (
 	"archive/tar"
-	"bytes"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
