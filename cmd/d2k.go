@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -127,7 +128,11 @@ func serve() {
 		SocketPath: cfg.SocketPath,
 		HealthPort: cfg.HealthPort,
 	}
+	defaultProjection := cfg.TLSCertFile == "/etc/d2k/tls/tls.crt" && cfg.TLSKeyFile == "/etc/d2k/tls/tls.key" && cfg.TLSCAFile == "/etc/d2k/tls/ca.crt"
 	if _, err := os.Stat(cfg.TLSCertFile); !cfg.Insecure && errors.Is(err, os.ErrNotExist) {
+		if !defaultProjection {
+			log.Fatal().Err(err).Msg("Custom TLS certificate path is missing; install the configured certificate files")
+		}
 		// No d2k-tls Secret mounted: a new install, or an upgrade from a
 		// release without mTLS. Use the Secret if it exists by now, or create
 		// the certificates.
@@ -145,7 +150,7 @@ func serve() {
 	// A generated Secret can be mounted while its first-start transaction is
 	// still pending. Check the API before opening a listener in the default
 	// projected volume configuration.
-	if !cfg.Insecure && serverCfg.CertPEM == nil && cfg.TLSCertFile == "/etc/d2k/tls/tls.crt" && cfg.TLSKeyFile == "/etc/d2k/tls/tls.key" && cfg.TLSCAFile == "/etc/d2k/tls/ca.crt" {
+	if !cfg.Insecure && serverCfg.CertPEM == nil && defaultProjection {
 		material, recovered, err := a.RecoverMountedTLS(ctx, cfg.TLSSANs)
 		if err != nil {
 			log.Fatal().Err(err).Msg("Unable to recover pending mounted TLS material")
@@ -154,10 +159,42 @@ func serve() {
 			serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
 		}
 	}
+	if serverCfg.CertPEM != nil {
+		// Kubelet projects the Secret independently of this process. Never
+		// open a listener using an indefinitely cached bootstrap generation.
+		projectCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		err := waitForTLSProjection(projectCtx, serverCfg)
+		cancel()
+		if err != nil {
+			log.Fatal().Err(err).Msg("Committed TLS generation was not projected; verify the d2k-tls volume")
+		}
+		serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = nil, nil, nil
+	}
 	handler := router.New(a, cfg.Namespace, cfg.SwarmMode)
 	err = server.Run(ctx, serverCfg, handler)
 	if err != nil {
 		log.Fatal().Str("context", "Startup").Err(err).Msg("Server error")
 	}
 	log.Info().Str("context", "Startup").Msg("Stopped")
+}
+
+func waitForTLSProjection(ctx context.Context, cfg server.Config) error {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cert, certErr := os.ReadFile(cfg.CertFile)
+		key, keyErr := os.ReadFile(cfg.KeyFile)
+		ca, caErr := os.ReadFile(cfg.CAFile)
+		if certErr == nil && keyErr == nil && caErr == nil && bytes.Equal(cert, cfg.CertPEM) && bytes.Equal(key, cfg.KeyPEM) && bytes.Equal(ca, cfg.CAPEM) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }

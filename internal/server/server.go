@@ -249,7 +249,7 @@ func readTLSFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, maxTLSFileSize+1))
 	if err != nil {
 		return nil, err
