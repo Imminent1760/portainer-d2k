@@ -52,6 +52,11 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	}
 	a := NewWithClient(client, ns)
 	a.restConfig = cfg
+	dns, err := client.CoreV1().Services("kube-system").Get(ctx, "kube-dns", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.clusterDNS, a.clusterDomain = dns.Spec.ClusterIP, "cluster.local"
 	a.isolation = &networkIsolationController{world: world}
 	if err := a.InitializeNetworkIsolation(ctx); err != nil {
 		t.Fatal(err)
@@ -103,6 +108,15 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 			Name: name, Image: "busybox:1.37.0", Entrypoint: []string{"sh", "-c"},
 			Cmd: []string{command}, Networks: []string{network}, RestartPolicy: restart,
 		}
+		project := "project-" + strings.TrimPrefix(network, "private-")
+		if network == "public-b" {
+			project = "project-b"
+		}
+		service := "probe"
+		if server {
+			service = "web"
+		}
+		opts.Labels = map[string]string{"com.docker.compose.project": project, "com.docker.compose.service": service}
 		if name == "server-a" {
 			opts.PublishAll = true
 			opts.ExposedPorts = map[string]struct{}{"8080/tcp": {}}
@@ -201,6 +215,12 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	expect(probeB, serverB.Status.PodIP, true)
 	expect(probeA, "server-a", true)
 	expect(probeB, "server-b", true)
+	expect(probeA, "web", true)
+	expect(probeB, "web", true)
+	expect(probeA, "web.compose-project-a."+ns+".svc.cluster.local", true)
+	expect(probeB, "web.compose-project-b."+ns+".svc.cluster.local", true)
+	expect(probeA, "web.compose-project-b."+ns+".svc.cluster.local", false)
+	expect(probeB, "web.compose-project-a."+ns+".svc.cluster.local", false)
 	expect(probeA, serverB.Status.PodIP, false)
 	expect(probeB, serverA.Status.PodIP, false)
 	expect(probeB, worldIP, true)

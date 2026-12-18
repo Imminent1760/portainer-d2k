@@ -110,6 +110,12 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 			},
 		},
 	}
+	const project = "migration-project"
+	d.Labels[d2ktypes.LabelComposeProject] = project
+	d.Spec.Template.Labels[d2ktypes.LabelComposeProject] = project
+	d.Spec.Template.Spec.Hostname = "web"
+	d.Spec.Template.Spec.Subdomain = projectDNSName(project)
+	d.Annotations[d2ktypes.AnnotationDockerLabels] = `{"com.docker.compose.project":"migration-project","com.docker.compose.service":"web"}`
 	depAPI := admin.AppsV1().Deployments(ns)
 	created, err := depAPI.Create(ctx, d, metav1.CreateOptions{})
 	if err != nil {
@@ -129,7 +135,7 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 	}
 	waitObserved()
 	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: workload, Namespace: ns, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: workload, Namespace: ns, Labels: map[string]string{d2ktypes.LabelManagedBy: d2ktypes.LabelManagedByValue, d2ktypes.LabelWorkloadName: workload}},
 		Spec: corev1.ServiceSpec{
 			Type:     corev1.ServiceTypeNodePort,
 			Selector: map[string]string{"app": workload},
@@ -137,6 +143,17 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		},
 	}
 	if _, err := admin.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	projectService := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: projectDNSName(project), Namespace: ns,
+			Labels:          map[string]string{d2ktypes.LabelManagedBy: d2ktypes.LabelManagedByValue, d2ktypes.LabelComposeProject: project},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: created.Name, UID: created.UID}},
+		},
+		Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{d2ktypes.LabelComposeProject: project}, PublishNotReadyAddresses: true},
+	}
+	if _, err := admin.CoreV1().Services(ns).Create(ctx, projectService, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	legacyPolicy := &networkingv1.NetworkPolicy{
@@ -163,7 +180,7 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 	}
 	a := newAdapter(client)
 	initial, err := a.PlanLegacyNetworkIsolation(ctx)
-	if err != nil || len(initial.Workloads) != 1 || len(initial.Services) != 1 || len(initial.Networks) != 1 {
+	if err != nil || len(initial.Workloads) != 1 || len(initial.Services) != 2 || len(initial.Networks) != 1 {
 		t.Fatalf("unexpected real migration preview: %+v %v", initial, err)
 	}
 	// Namespace resourceVersion change invalidates the exact reviewed plan.
@@ -194,7 +211,7 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		t.Fatalf("workload metadata did not survive partial migration: %v", err)
 	}
 	recovered, err := a.PlanLegacyNetworkIsolation(ctx)
-	if err != nil || len(recovered.Workloads) != 0 || len(recovered.Services) != 1 {
+	if err != nil || len(recovered.Workloads) != 0 || len(recovered.Services) != 2 {
 		t.Fatalf("recovery plan did not isolate remaining mutation: %+v %v", recovered, err)
 	}
 	if err := a.ApplyLegacyNetworkIsolation(ctx, recovered.Digest); err != nil {
@@ -207,6 +224,10 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 	bound, err := client.CoreV1().Services(ns).Get(ctx, workload, metav1.GetOptions{})
 	if err != nil || !serviceBoundToDeployment(bound, partial) {
 		t.Fatalf("service not bound after recovery: %v", err)
+	}
+	projectBound, err := client.CoreV1().Services(ns).Get(ctx, projectService.Name, metav1.GetOptions{})
+	if err != nil || projectBound.Annotations[composeProjectNameAnnotation] != project || projectBound.Spec.Selector[d2ktypes.LabelManagedBy] != d2ktypes.LabelManagedByValue || len(projectBound.OwnerReferences) != 1 || projectBound.OwnerReferences[0].UID != created.UID {
+		t.Fatalf("shared DNS service not safely migrated: %v", err)
 	}
 	if _, err := client.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("legacy recovery record lost: %v", err)
