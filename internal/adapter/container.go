@@ -1697,6 +1697,19 @@ func (a *KubernetesDockerAdapter) ensureProjectDNSService(ctx context.Context, p
 			PublishNotReadyAddresses: true,
 		},
 	}
+	if a.isolation != nil {
+		deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+		if err != nil {
+			return err
+		}
+		if err := validateProjectDNSService(svc, project, deployments.Items); err != nil {
+			return errdefs.Conflict(err)
+		}
+		bindProjectDNSService(svc, project)
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+	}
 	_, err := a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{})
 	if !errors.IsAlreadyExists(err) {
 		return err
@@ -1711,7 +1724,22 @@ func (a *KubernetesDockerAdapter) ensureProjectDNSService(ctx context.Context, p
 		if existing.Labels[types.LabelManagedBy] != types.LabelManagedByValue || existing.Labels[types.LabelComposeProject] != label {
 			return errdefs.Conflict(fmt.Errorf("service %q, needed for the DNS of compose project %q, is already in use", name, project))
 		}
-		existing.OwnerReferences = append(existing.OwnerReferences, ownerRef)
+		if a.isolation != nil {
+			deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+			if err != nil {
+				return err
+			}
+			if err := validateProjectDNSService(existing, project, deployments.Items); err != nil {
+				return errdefs.Conflict(err)
+			}
+			bindProjectDNSService(existing, project)
+			if err := a.checkIsolationLease(ctx); err != nil {
+				return err
+			}
+		}
+		if !slices.ContainsFunc(existing.OwnerReferences, func(ref metav1.OwnerReference) bool { return ref.UID == ownerRef.UID }) {
+			existing.OwnerReferences = append(existing.OwnerReferences, ownerRef)
+		}
 		_, err = a.client.CoreV1().Services(a.namespace).Update(ctx, existing, metav1.UpdateOptions{})
 		return err
 	})
