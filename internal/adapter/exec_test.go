@@ -44,7 +44,7 @@ func newExecAdapter(t *testing.T) (*KubernetesDockerAdapter, *fake.Clientset, fu
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		paths = append(paths, r.URL.Path)
+		paths = append(paths, r.URL.Path+"?"+r.URL.RawQuery)
 		mu.Unlock()
 		http.Error(w, "recorded", http.StatusForbidden)
 	}))
@@ -88,12 +88,14 @@ func TestExecDuringPodReplacementRunsInTheNewPod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: "d2k", Labels: labels, CreationTimestamp: started, DeletionTimestamp: &deleting},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: started}},
 		}}},
 	}, {
 		ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "d2k", Labels: labels, CreationTimestamp: metav1.Now()},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web",
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
 		}}},
 	}} {
@@ -112,6 +114,7 @@ func TestExecDuringPodReplacementRunsInTheNewPod(t *testing.T) {
 			return
 		}
 		p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 		}}}
 		_, _ = client.CoreV1().Pods("d2k").UpdateStatus(ctx, p, metav1.UpdateOptions{})
@@ -121,7 +124,47 @@ func TestExecDuringPodReplacementRunsInTheNewPod(t *testing.T) {
 	if err != nil && strings.Contains(err.Error(), "not running") {
 		t.Fatalf("exec during the replacement = %v, want it run in the new pod", err)
 	}
-	if p := posted(); len(p) != 1 || !strings.HasSuffix(p[0], "/pods/web-new/exec") {
+	if p := posted(); len(p) != 1 || !strings.Contains(p[0], "/pods/web-new/exec?") {
 		t.Fatalf("exec requests = %v, want one to web-new", p)
+	}
+}
+
+func TestExecTargetsWorkloadInsteadOfSidecar(t *testing.T) {
+	a, client, posted := newExecAdapter(t)
+	ctx := context.Background()
+	if _, _, err := a.CreateContainer(ctx, RunOptions{Name: "web", Image: "nginx"}); err != nil {
+		t.Fatal(err)
+	}
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-pod", Namespace: "d2k", Labels: map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar"}, {Name: "web"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			{Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+		}},
+	}
+	if _, err := client.CoreV1().Pods("d2k").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContainer(ctx, ExecOptions{Name: "web", Cmd: []string{"true"}}, ExecStreams{}); err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("exec with only sidecar running = %v", err)
+	}
+	if len(posted()) != 0 {
+		t.Fatalf("exec reached an unrelated container: %v", posted())
+	}
+	p.Status.ContainerStatuses[1].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.ExecContainer(ctx, ExecOptions{Name: "web", Cmd: []string{"true"}}, ExecStreams{})
+	_ = a.AttachContainer(ctx, "web", false, ExecStreams{Stdout: io.Discard})
+	requests := posted()
+	if len(requests) != 2 {
+		t.Fatalf("expected exec and attach requests, got %v", requests)
+	}
+	for _, request := range requests {
+		if !strings.Contains(request, "container=web") || strings.Contains(request, "container=sidecar") {
+			t.Fatalf("request addressed the wrong container: %s", request)
+		}
 	}
 }

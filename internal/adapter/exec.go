@@ -8,11 +8,13 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 	utilexec "k8s.io/client-go/util/exec"
 
 	"github.com/portainer/d2k/internal/errdefs"
+	"github.com/portainer/d2k/internal/types"
 )
 
 // ExecOptions mirrors the subset of docker exec flags d2k supports.
@@ -36,7 +38,7 @@ type ExecStreams struct {
 // ExecContainer runs a command in the container's pod and returns its exit
 // code. An error means the command could not be run or streamed.
 func (a *KubernetesDockerAdapter) ExecContainer(ctx context.Context, opts ExecOptions, streams ExecStreams) (int, error) {
-	pod, err := a.runningPod(ctx, opts.Name)
+	pod, target, err := a.runningPod(ctx, opts.Name)
 	if err != nil {
 		return 0, err
 	}
@@ -53,7 +55,7 @@ func (a *KubernetesDockerAdapter) ExecContainer(ctx context.Context, opts ExecOp
 		Namespace(a.namespace).
 		SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
-			Container: pod.Spec.Containers[0].Name,
+			Container: target,
 			Command:   opts.Cmd,
 			Stdin:     streams.Stdin != nil,
 			Stdout:    streams.Stdout != nil,
@@ -84,7 +86,7 @@ func (a *KubernetesDockerAdapter) ExecContainer(ctx context.Context, opts ExecOp
 // container, as `kubectl attach` does. It returns when the process ends or
 // the streams close.
 func (a *KubernetesDockerAdapter) AttachContainer(ctx context.Context, name string, tty bool, streams ExecStreams) error {
-	pod, err := a.runningPod(ctx, name)
+	pod, target, err := a.runningPod(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -95,7 +97,7 @@ func (a *KubernetesDockerAdapter) AttachContainer(ctx context.Context, name stri
 		Namespace(a.namespace).
 		SubResource("attach").
 		VersionedParams(&corev1.PodAttachOptions{
-			Container: pod.Spec.Containers[0].Name,
+			Container: target,
 			Stdin:     streams.Stdin != nil,
 			Stdout:    streams.Stdout != nil,
 			Stderr:    streams.Stderr != nil && !tty,
@@ -115,24 +117,80 @@ func (a *KubernetesDockerAdapter) AttachContainer(ctx context.Context, name stri
 	})
 }
 
-// runningPod returns the pod that runs the named container. A pod
-// Kubernetes replaced is the container's run until the new pod's container
-// starts (containerState): wait for that, rather than refuse a container
-// inspect reports running.
-func (a *KubernetesDockerAdapter) runningPod(ctx context.Context, name string) (*corev1.Pod, error) {
+// workloadContainerName identifies the primary container of a d2k workload.
+// Older deployments can have a different name, but only a single-container
+// template is unambiguous in that case.
+func workloadContainerName(deployment string, containers []corev1.Container) string {
+	for _, c := range containers {
+		if c.Name == deployment {
+			return c.Name
+		}
+	}
+	if len(containers) == 1 {
+		return containers[0].Name
+	}
+	return ""
+}
+
+// runningPod resolves the primary container before starting an exec/attach.
+// A running sidecar is not evidence that the managed container is running.
+func (a *KubernetesDockerAdapter) runningPod(ctx context.Context, name string) (*corev1.Pod, string, error) {
 	resolved, err := a.resolveDeploymentName(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
+	if err != nil {
+		return nil, "", err
+	}
+	if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil {
+		return nil, "", errdefs.Conflict(fmt.Errorf("container %s is no longer managed", name))
+	}
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	if target == "" {
+		return nil, "", errdefs.Conflict(fmt.Errorf("container %s has no unambiguous managed container", name))
 	}
 	pod, err := a.currentPodForDeployment(ctx, resolved)
 	if err != nil && !errors.Is(err, errNoPod) {
-		return nil, err
+		return nil, "", err
 	}
-	if pod != nil && pod.Status.Phase != corev1.PodRunning {
-		pod = a.waitForContainerStarted(ctx, pod, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for pod != nil && pod.DeletionTimestamp == nil {
+		found := false
+		for _, c := range pod.Spec.Containers {
+			if c.Name == target {
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		waiting := true
+		for _, s := range pod.Status.ContainerStatuses {
+			if s.Name != target {
+				continue
+			}
+			if s.State.Running != nil && pod.Status.Phase == corev1.PodRunning {
+				return pod, target, nil
+			}
+			waiting = s.State.Waiting != nil && waitingWhileCreating[s.State.Waiting.Reason]
+			break
+		}
+		if !waiting || unschedulable(pod) || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", errdefs.Conflict(fmt.Errorf("container %s is not running", name))
+		case <-time.After(200 * time.Millisecond):
+		}
+		next, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		if err != nil || next.UID != pod.UID {
+			break
+		}
+		pod = next
 	}
-	if pod == nil || pod.Status.Phase != corev1.PodRunning {
-		return nil, errdefs.Conflict(fmt.Errorf("container %s is not running", name))
-	}
-	return pod, nil
+	return nil, "", errdefs.Conflict(fmt.Errorf("container %s is not running", name))
 }
