@@ -189,7 +189,7 @@ func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(state)
+	raw, err := boundedSwarmHealthState(state, desiredReplicaCount(deployment))
 	if err != nil {
 		return nil, err
 	}
@@ -1078,4 +1078,81 @@ func (a *KubernetesDockerAdapter) verifySwarmDeployment(ctx context.Context, exp
 		return fmt.Errorf("service %q identity or generation changed", expected.Name)
 	}
 	return a.checkHealthLease(ctx)
+}
+
+const (
+	swarmTaskHistoryTotalLimit = 512
+	maxSwarmHealthStateBytes   = 900 << 10
+)
+
+// Only diagnostic history is expendable. Active slot identity, restart
+// accounting and pending destructive intents must never be discarded to fit
+// the Kubernetes ConfigMap limit.
+func boundedSwarmHealthState(state *swarmHealthLifecycleState, desired int) ([]byte, error) {
+	type historyEntry struct {
+		key string
+		at  time.Time
+	}
+	var history []historyEntry
+	pending := 0
+	for key, slot := range state.Slots {
+		if slot == nil {
+			delete(state.Slots, key)
+			continue
+		}
+		if slot.Pending != nil && slot.Pending.DeleteCommittedAt == 0 {
+			pending++
+		}
+		if slot.Slot > desired && slot.CurrentPodUID == "" && slot.Pending == nil {
+			slot.RestartHistory = nil
+		}
+		if len(slot.TaskHistory) > swarmTaskHistoryLimit {
+			slot.TaskHistory = slot.TaskHistory[len(slot.TaskHistory)-swarmTaskHistoryLimit:]
+		}
+		for _, record := range slot.TaskHistory {
+			at, _ := time.Parse(time.RFC3339Nano, record.UpdatedAt)
+			history = append(history, historyEntry{key: key, at: at})
+		}
+	}
+	sort.SliceStable(history, func(i, j int) bool {
+		if history[i].at.Equal(history[j].at) {
+			return history[i].key < history[j].key
+		}
+		return history[i].at.After(history[j].at)
+	})
+	if len(history) > swarmTaskHistoryTotalLimit {
+		history = history[:swarmTaskHistoryTotalLimit]
+	}
+	counts := map[string]int{}
+	for _, record := range history {
+		counts[record.key]++
+	}
+	for key, slot := range state.Slots {
+		slot.TaskHistory = slot.TaskHistory[len(slot.TaskHistory)-counts[key]:]
+		if slot.Slot > desired && slot.CurrentPodUID == "" && slot.Pending == nil && len(slot.TaskHistory) == 0 {
+			delete(state.Slots, key)
+		}
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return nil, err
+	}
+	// Reserve room to finalize each pending deletion, including its commit
+	// timestamps and restart count. History may be shed, but intents may not.
+	if len(raw)+128*pending > maxSwarmHealthStateBytes {
+		for key, slot := range state.Slots {
+			slot.TaskHistory = nil
+			if slot.Slot > desired && slot.CurrentPodUID == "" && slot.Pending == nil {
+				delete(state.Slots, key)
+			}
+		}
+		raw, err = json.Marshal(state)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(raw)+128*pending > maxSwarmHealthStateBytes {
+		return nil, fmt.Errorf("Swarm lifecycle state exceeds safe ConfigMap capacity; reduce service scale or review restart policy before continuing")
+	}
+	return raw, nil
 }
