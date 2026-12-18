@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+
+	"github.com/portainer/d2k/internal/streams"
 )
 
 // Config selects and configures the listeners.
@@ -53,6 +55,10 @@ const readHeaderTimeout = 30 * time.Second
 // then shuts them down gracefully. It fails before serving anything when the
 // TLS material cannot be loaded.
 func Run(ctx context.Context, cfg Config, handler http.Handler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	handler = streams.WithLifetime(ctx, handler)
+	baseContext := func(net.Listener) context.Context { return ctx }
 	var servers []*http.Server
 	var listeners []net.Listener
 	var checkReady func() error
@@ -65,6 +71,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 
 	api := &http.Server{
 		Handler:           handler,
+		BaseContext:       baseContext,
 		ReadHeaderTimeout: readHeaderTimeout,
 		// A non-nil, empty map disables HTTP/2: Docker's attach and exec
 		// endpoints hijack the HTTP/1.1 connection.
@@ -102,7 +109,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 			return err
 		}
 		log.Info().Str("context", "Server").Any("path", cfg.SocketPath).Msg("Serving the Docker API on a unix socket")
-		sock := &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
+		sock := &http.Server{Handler: handler, BaseContext: baseContext, ReadHeaderTimeout: readHeaderTimeout}
 		servers, listeners = append(servers, sock), append(listeners, l)
 	}
 
@@ -135,6 +142,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 
 	select {
 	case err := <-errs:
+		cancel()
 		shutdown(servers)
 		return err
 	case <-ctx.Done():

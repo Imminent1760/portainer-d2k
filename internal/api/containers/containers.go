@@ -685,7 +685,7 @@ func (h *Handler) Attach(w http.ResponseWriter, r *http.Request) {
 
 	// The attach outlives the request's context, which Go cancels when the
 	// client half-closes after sending stdin; it ends with the process.
-	ctx, stop := context.WithCancel(context.WithoutCancel(r.Context()))
+	ctx, stop := context.WithCancel(streams.Lifetime(r.Context()))
 	defer stop()
 	// A pod force-deleted or lost out from under the stream never gets the
 	// kubelet to end it (D2K-038): cancel ctx shortly after the container's

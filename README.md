@@ -528,3 +528,7 @@ Additional networking features with no Kubernetes equivalent:
 ### Copied-file snapshot safety
 
 Copied files are committed through a Deployment resource-version update to a new immutable, UID-owned Secret. Existing snapshots are never modified or adopted from another workload. Older snapshots may still be referenced by Pods or ReplicaSets and are retained until Kubernetes garbage-collects the owning Deployment. Namespace quotas therefore also apply to retained snapshots. Identical uploads to an immutable generation are no-ops. Do not run copy and start concurrently: direct-Pod creation and Deployment updates are separate Kubernetes operations, so an already-issued start can use its prior template. A definitive conflict is retried against the current owner; ambiguous responses retain the staged Secret rather than risk deleting live data.
+
+### Exec resource limits
+
+A daemon retains at most 1,024 exec IDs and permits at most 128 running exec streams. Unstarted and completed IDs expire after ten minutes and are pruned on API access. Exec request bodies are limited to 64 KiB and execution streams to 24 hours. Detached and hijacked operations survive client stdin half-close but not daemon cancellation. Kubernetes remote-command cancellation closes the stream; it is not a guarantee that a process inside a container has been killed.

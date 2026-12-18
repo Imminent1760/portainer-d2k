@@ -37,6 +37,14 @@ const finishedRetention = 10 * time.Minute
 // to run.
 const startingTimeout = 2 * time.Minute
 
+// Bound retained command data and concurrent execution streams per daemon.
+const (
+	maxExecInstances = 1024
+	maxRunningExecs  = 128
+	maxExecBodyBytes = 64 << 10
+	maxExecDuration  = 24 * time.Hour
+)
+
 // Handler holds the exec instances, which live in memory as in the daemon.
 type Handler struct {
 	adapter   *adapter.KubernetesDockerAdapter
@@ -65,6 +73,7 @@ func NewHandler(a *adapter.KubernetesDockerAdapter) *Handler {
 
 // Create handles POST /containers/{id}/exec.
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxExecBodyBytes)
 	var req container.ExecCreateRequest
 	if err := httputils.ParseJSON(r, &req); err != nil {
 		httputils.WriteError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %s", err))
@@ -125,14 +134,10 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		inst.resize.Push(req.ConsoleSize[0], req.ConsoleSize[1])
 	}
 
-	h.mu.Lock()
-	for id, old := range h.instances {
-		if old.isStaleBefore(time.Now().Add(-finishedRetention)) {
-			delete(h.instances, id)
-		}
+	if !h.register(inst) {
+		httputils.WriteError(w, http.StatusTooManyRequests, "exec instance limit reached")
+		return
 	}
-	h.instances[inst.id] = inst
-	h.mu.Unlock()
 
 	httputils.WriteJSON(w, http.StatusCreated, map[string]string{"Id": inst.id})
 }
@@ -173,6 +178,7 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxExecBodyBytes)
 	var req container.ExecStartRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		httputils.WriteError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %s", err))
@@ -189,8 +195,8 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 		httputils.WriteErrorFrom(w, err)
 		return
 	}
-	if !inst.markStarted() {
-		httputils.WriteErrorFrom(w, errdefs.Conflict(fmt.Errorf("exec %s has already been started", inst.id)))
+	if status := h.startInstance(inst); status != http.StatusOK {
+		httputils.WriteError(w, status, "exec instance expired, already started, or concurrent limit reached")
 		return
 	}
 	if req.ConsoleSize != nil {
@@ -199,14 +205,19 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 
 	if req.Detach {
 		// run logs the error: a detached exec has no client to report it to.
-		go func() { _ = h.run(context.Background(), inst, adapter.ExecStreams{Resize: inst.resize}) }()
+		go func() {
+			ctx, cancel := context.WithTimeout(streams.Lifetime(r.Context()), maxExecDuration)
+			defer cancel()
+			_ = h.run(ctx, inst, adapter.ExecStreams{Resize: inst.resize})
+		}()
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	conn, in, err := streams.Hijack(w, r, inst.opts.Tty)
 	if err != nil {
-		inst.finish(0)
+		inst.finish(126)
+		inst.resize.Close()
 		httputils.WriteErrorFrom(w, err)
 		return
 	}
@@ -232,7 +243,11 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 	// After the hijack the request's context is cancelled when the client
 	// closes its side, as `docker exec -i` does once stdin is sent; the
 	// command still owes its output. The stream ends with the command.
-	if err := h.run(context.WithoutCancel(r.Context()), inst, s); err != nil {
+	ctx, cancel := context.WithTimeout(streams.Lifetime(r.Context()), maxExecDuration)
+	defer cancel()
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	if err := h.run(ctx, inst, s); err != nil {
 		// The client has no other channel for the error: write it to the stream.
 		msg := []byte(err.Error() + "\r\n")
 		if !inst.opts.Tty {
@@ -316,12 +331,69 @@ func (h *Handler) Inspect(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) lookup(w http.ResponseWriter, r *http.Request) (*instance, bool) {
 	h.mu.Lock()
+	h.pruneLocked(time.Now())
 	inst, ok := h.instances[r.PathValue("id")]
 	h.mu.Unlock()
 	if !ok {
 		httputils.WriteErrorFrom(w, errdefs.NotFound(fmt.Errorf("no such exec instance: %s", r.PathValue("id"))))
 	}
 	return inst, ok
+}
+
+func (h *Handler) pruneLocked(now time.Time) {
+	for id, inst := range h.instances {
+		if inst.isStaleBefore(now.Add(-finishedRetention)) {
+			delete(h.instances, id)
+			inst.resize.Close()
+		}
+	}
+}
+
+func (h *Handler) register(inst *instance) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(time.Now())
+	if len(h.instances) >= maxExecInstances {
+		return false
+	}
+	h.instances[inst.id] = inst
+	return true
+}
+
+// Start and expiration are coordinated under the same registry lock.
+// An expired instance cannot become an untracked running command.
+func (h *Handler) startInstance(inst *instance) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(time.Now())
+	if h.instances[inst.id] != inst {
+		return http.StatusNotFound
+	}
+	if inst.hasStarted() {
+		return http.StatusConflict
+	}
+	running := 0
+	for _, other := range h.instances {
+		other.mu.Lock()
+		active := other.running
+		other.mu.Unlock()
+		if active {
+			running++
+		}
+	}
+	if running >= maxRunningExecs {
+		return http.StatusTooManyRequests
+	}
+	if !inst.markStarted() {
+		return http.StatusConflict
+	}
+	return http.StatusOK
+}
+
+func (i *instance) hasStarted() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.started
 }
 
 func (i *instance) markStarted() bool {

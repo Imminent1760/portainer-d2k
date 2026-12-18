@@ -5,6 +5,7 @@ package streams
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -47,6 +48,34 @@ func (m muxWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type lifetimeKey struct{}
+
+// WithLifetime exposes the daemon lifetime independently of a request's
+// cancellation. Docker clients may half-close stdin while expecting output.
+func WithLifetime(ctx context.Context, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), lifetimeKey{}, ctx)))
+	})
+}
+
+// Lifetime returns the daemon lifetime for a streaming or detached operation.
+func Lifetime(ctx context.Context) context.Context {
+	if lifetime, ok := ctx.Value(lifetimeKey{}).(context.Context); ok {
+		return lifetime
+	}
+	return context.WithoutCancel(ctx)
+}
+
+type lifetimeConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *lifetimeConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 // Hijack takes over the connection of an attach or exec request and writes
 // the response head as the daemon does: 101 UPGRADED when the client asked
 // to upgrade to "tcp", 200 otherwise; a raw stream for a TTY, a multiplexed
@@ -62,6 +91,10 @@ func Hijack(w http.ResponseWriter, r *http.Request, tty bool) (net.Conn, *bufio.
 		return nil, nil, fmt.Errorf("unable to take over the connection: %w", err)
 	}
 
+	// HTTP Server.Shutdown does not own hijacked connections.
+	// Close them even when a stream is blocked on a client read/write.
+	raw := conn
+	conn = &lifetimeConn{Conn: raw, stop: context.AfterFunc(Lifetime(r.Context()), func() { _ = raw.Close() })}
 	contentType := "application/vnd.docker.multiplexed-stream"
 	if tty {
 		contentType = "application/vnd.docker.raw-stream"
