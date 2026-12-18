@@ -237,3 +237,112 @@ func freePort(t *testing.T) int {
 	defer func() { _ = l.Close() }()
 	return l.Addr().(*net.TCPAddr).Port
 }
+
+func TestMutualTLSRejectsInvalidGenerationAndRecoversWithoutMtimeAdvance(t *testing.T) {
+	dir := newPKI(t)
+	srv := startMTLS(t, dir)
+	keyPath := filepath.Join(dir, "server", "tls.key")
+	later := time.Now().Add(time.Minute)
+	if err := os.WriteFile(keyPath, []byte("invalid key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keyPath, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client(t, dir, dir).Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("new TLS handshake accepted stale trust after a corrupt update")
+	}
+
+	rotated := newPKI(t)
+	older := later.Add(-time.Hour)
+	for _, file := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		data, err := os.ReadFile(filepath.Join(rotated, "server", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "server", file)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, older, older); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := client(t, rotated, rotated).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("valid rotation with older timestamps rejected: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp, err := client(t, rotated, dir).Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("old client trust survived rotation")
+	}
+}
+
+func TestMutualTLSReloadsProjectedSecretGenerationWithEqualMtime(t *testing.T) {
+	old, next := newPKI(t), newPKI(t)
+	projected := t.TempDir()
+	for _, file := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		for _, dir := range []string{old, next} {
+			if err := os.Chtimes(filepath.Join(dir, "server", file), time.Unix(1700000000, 0), time.Unix(1700000000, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join("..data", file), filepath.Join(projected, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(old, "server"), filepath.Join(projected, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := mutualTLS(filepath.Join(projected, "tls.crt"), filepath.Join(projected, "tls.key"), filepath.Join(projected, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(ok)
+	srv.TLS = cfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	resp, err := client(t, old, old).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if err := os.Symlink(filepath.Join(next, "server"), filepath.Join(projected, "..data-new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(projected, "..data-new"), filepath.Join(projected, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client(t, next, next).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("projected generation switch with equal timestamps rejected: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestTLSReadinessTracksInvalidMaterial(t *testing.T) {
+	dir := newPKI(t)
+	_, ready, err := reloadingMutualTLS(filepath.Join(dir, "server", "tls.crt"), filepath.Join(dir, "server", "tls.key"), filepath.Join(dir, "server", "ca.crt"))
+	if err != nil || ready() != nil {
+		t.Fatalf("valid initial TLS material unavailable: %v", err)
+	}
+	path := filepath.Join(dir, "server", "ca.crt")
+	ca, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ready() == nil {
+		t.Fatal("readiness accepted missing CA")
+	}
+	if err := os.WriteFile(path, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(); err != nil {
+		t.Fatalf("readiness did not recover: %v", err)
+	}
+}

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Disposable Kind only: actual image, optional Secret volume, first start,
+# certificate rotation without restarting the serving process.
+set -euo pipefail
+if [[ "${D2K_DISPOSABLE_KIND:-}" != 1 || "${CLUSTER:-}" != d2k-tls ]]; then
+  echo "Refusing: requires disposable d2k-tls Kind cluster" >&2
+  exit 2
+fi
+umask 077
+. "$(dirname "$0")/upgrade-lib.sh"
+ns=e2e-tls-projection
+image working-tree tls-projection
+k apply -f "$ROOT/deploy/admission-policy.yaml" >/dev/null
+namespaces+=("$ns")
+render "$ROOT/deploy/kubernetes.yaml" "$ns" tls-projection false | k apply -f - >/dev/null
+k -n "$ns" rollout status deployment/d2k --timeout=240s
+old=$(client_cert "$ns")
+pod_uid=$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.uid}')
+k -n "$ns" port-forward svc/d2k 26783:2376 >"$WORKDIR/forward.log" 2>&1 &
+forwards+=($!)
+ping() {
+  curl -q --silent --fail --max-time 3 --cacert "$1/ca.pem" --cert "$2/cert.pem" --key "$2/key.pem" https://localhost:26783/_ping
+}
+eventually_ping() {
+  local deadline=$((SECONDS + 180))
+  until [[ "$(ping "$1" "$2" 2>/dev/null)" == OK ]]; do
+    if (( SECONDS >= deadline )); then
+      echo "TLS positive control did not converge" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+eventually_ping "$old" "$old"
+echo "PASS generated TLS projected and real daemon accepts client"
+(cd "$ROOT" && go run ./cmd pki init --san localhost,127.0.0.1 --out "$WORKDIR/rotated" >/dev/null)
+k -n "$ns" create secret generic d2k-tls --from-file="$WORKDIR/rotated/server" --dry-run=client -o yaml | k apply -f - >/dev/null
+next="$WORKDIR/rotated/client"
+eventually_ping "$next" "$next"
+if ping "$next" "$old" >/dev/null 2>&1; then
+  echo "FAIL old client trust survived projected rotation" >&2
+  exit 1
+fi
+[[ "$(ping "$next" "$next")" == OK ]]
+[[ "$pod_uid" == "$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.uid}')" ]]
+echo "PASS rotated projection accepted; old client denied; unchanged daemon Pod"

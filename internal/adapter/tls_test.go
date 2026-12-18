@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -160,5 +161,77 @@ func TestEnsureTLSKeepsTheCertificatesWhenD2KClientIsDeleted(t *testing.T) {
 	}
 	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, ClientTLSSecretName, metav1.GetOptions{}); err == nil {
 		t.Error("d2k wrote a d2k-client again, which no longer matches the CA clients have")
+	}
+}
+
+func TestRecoverMountedPendingTLSUsesSameGeneration(t *testing.T) {
+	a, client := newTestAdapter(t)
+	ctx := context.Background()
+	fail := true
+	client.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		s := action.(k8stesting.CreateAction).GetObject().(*corev1.Secret)
+		if s.Name == ClientTLSSecretName && fail {
+			fail = false
+			return true, nil, fmt.Errorf("interrupted before client publication")
+		}
+		return false, nil, nil
+	})
+	if _, _, err := a.EnsureTLS(ctx, nil); err == nil {
+		t.Fatal("expected interrupted bootstrap")
+	}
+	before, err := client.CoreV1().Secrets(testNamespace).Get(ctx, TLSSecretName, metav1.GetOptions{})
+	if err != nil || before.Annotations[annotationClientPending] != "true" {
+		t.Fatalf("missing durable pending server: %v", err)
+	}
+	material, recovered, err := a.RecoverMountedTLS(ctx, nil)
+	if err != nil || !recovered || !bytes.Equal(material.CA, before.Data["ca.crt"]) {
+		t.Fatalf("mounted recovery changed the CA or failed: recovered=%t err=%v", recovered, err)
+	}
+	stage, err := client.CoreV1().Secrets(testNamespace).Get(ctx, tlsBootstrapName, metav1.GetOptions{})
+	if err != nil || len(stage.Data) != 0 || stage.Annotations[annotationTLSRetired] != "true" {
+		t.Fatalf("bootstrap reservation not scrubbed: %v", err)
+	}
+	// A stale initializer which observed no server must retry, not create
+	// a different set of keys after the original generation committed.
+	if _, err := a.tlsBootstrap(ctx, client.CoreV1().Secrets(testNamespace), nil, nil); err == nil {
+		t.Fatal("stale initializer reopened the retired bootstrap")
+	}
+}
+
+func TestConcurrentEnsureTLSConvergesToOneCA(t *testing.T) {
+	a, client := newTestAdapter(t)
+	ctx := context.Background()
+	const workers = 6
+	var wg sync.WaitGroup
+	results := make([]TLSMaterial, workers)
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			adapter := NewWithClient(client, testNamespace)
+			results[i], _, errs[i] = adapter.EnsureTLS(ctx, nil)
+		}()
+	}
+	wg.Wait()
+	for i := range workers {
+		if errs[i] != nil || !bytes.Equal(results[i].CA, results[0].CA) {
+			t.Fatalf("competing bootstrap %d did not converge: %v", i, errs[i])
+		}
+	}
+	server, err := client.CoreV1().Secrets(testNamespace).Get(ctx, TLSSecretName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := client.CoreV1().Secrets(testNamespace).Get(ctx, ClientTLSSecretName, metav1.GetOptions{})
+	if err != nil || server.Annotations[annotationClientPending] != "" || !tlsClientMatches(server, cert) {
+		t.Fatalf("committed server and client differ: %v", err)
+	}
+	stage, err := client.CoreV1().Secrets(testNamespace).Get(ctx, tlsBootstrapName, metav1.GetOptions{})
+	if err != nil || len(stage.Data) != 0 || stage.Annotations[annotationTLSRetired] != "true" {
+		t.Fatalf("concurrent bootstrap retained private staging data: %v", err)
+	}
+	if _, created, err := a.EnsureTLS(ctx, nil); err != nil || created {
+		t.Fatalf("committed TLS pair was not idempotent: %t %v", created, err)
 	}
 }

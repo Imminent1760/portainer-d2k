@@ -261,6 +261,16 @@ func (h *Handler) PutArchive(w http.ResponseWriter, r *http.Request) {
 		httputils.WriteErrorFrom(w, errdefs.InvalidParameter(errors.New("path is required")))
 		return
 	}
+	// Archive uploads are bounded separately from long-lived logs and exec.
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		httputils.WriteErrorFrom(w, err)
+		return
+	}
+	defer func() {
+		_ = r.Body.Close()
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 	if err := h.adapter.CopyToContainer(r.Context(), r.PathValue("id"), dir, r.Body); err != nil {
 		log.Error().Str("context", "ContainersAPI").Str("id", r.PathValue("id")).Err(err).Msg("CopyToContainer failed")
 		httputils.WriteErrorFrom(w, err)
@@ -675,7 +685,7 @@ func (h *Handler) Attach(w http.ResponseWriter, r *http.Request) {
 
 	// The attach outlives the request's context, which Go cancels when the
 	// client half-closes after sending stdin; it ends with the process.
-	ctx, stop := context.WithCancel(context.WithoutCancel(r.Context()))
+	ctx, stop := context.WithCancel(streams.Lifetime(r.Context()))
 	defer stop()
 	// A pod force-deleted or lost out from under the stream never gets the
 	// kubelet to end it (D2K-038): cancel ctx shortly after the container's

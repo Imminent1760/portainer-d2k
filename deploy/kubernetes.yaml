@@ -254,14 +254,20 @@ spec:
               exec:
                 command: ["/d2k", "sleep", "5"]
           # The Docker API requires a client certificate, so probes use the
-          # plain health port, which serves /healthz only.
+          # plain health port. Allow time for initial Secret projection.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 5
+            failureThreshold: 42
           livenessProbe:
             httpGet:
               path: /healthz
               port: health
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: health
           resources:
             requests:

@@ -3,6 +3,7 @@ package exec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,7 +76,7 @@ func TestStartRefusesAContainerThatIsNotRunning(t *testing.T) {
 		{stopped.ID, `{"Detach":true}`, http.StatusConflict},
 		{"removed", `{}`, http.StatusNotFound},
 	} {
-		h.instances["e"] = &instance{id: "e", containerID: tc.containerID, opts: adapter.ExecOptions{Name: tc.containerID, Cmd: []string{"true"}}, resize: streams.NewSizeQueue()}
+		h.instances["e"] = &instance{id: "e", containerID: tc.containerID, created: time.Now(), opts: adapter.ExecOptions{Name: tc.containerID, Cmd: []string{"true"}}, resize: streams.NewSizeQueue()}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/exec/e/start", strings.NewReader(tc.body)))
 		if rec.Code != tc.want {
@@ -127,5 +128,43 @@ func TestUnstartedExecIsForgotten(t *testing.T) {
 	running.finished = now.Add(-2 * finishedRetention)
 	if !running.isStaleBefore(cutoff) {
 		t.Error("an instance finished for longer than the retention is kept")
+	}
+}
+
+func TestExecRegistryBoundsAndExpiresOnLookup(t *testing.T) {
+	h := NewHandler(nil)
+	for i := range maxExecInstances {
+		if !h.register(&instance{id: fmt.Sprint(i), created: time.Now(), resize: streams.NewSizeQueue()}) {
+			t.Fatal("registry filled early")
+		}
+	}
+	if h.register(&instance{id: "extra", created: time.Now(), resize: streams.NewSizeQueue()}) {
+		t.Fatal("registry exceeded its limit")
+	}
+	h.instances["0"].created = time.Now().Add(-2 * finishedRetention)
+	req := httptest.NewRequest("GET", "/exec/0/json", nil)
+	req.SetPathValue("id", "0")
+	rec := httptest.NewRecorder()
+	h.Inspect(rec, req)
+	if rec.Code != http.StatusNotFound || len(h.instances) != maxExecInstances-1 {
+		t.Fatal("expired instance retained")
+	}
+}
+
+func TestExecRunningLimitAndExpiredStart(t *testing.T) {
+	h := NewHandler(nil)
+	for i := range maxRunningExecs {
+		inst := &instance{id: fmt.Sprint(i), created: time.Now(), resize: streams.NewSizeQueue()}
+		if !h.register(inst) || h.startInstance(inst) != http.StatusOK {
+			t.Fatal("running limit reached early")
+		}
+	}
+	inst := &instance{id: "next", created: time.Now(), resize: streams.NewSizeQueue()}
+	if !h.register(inst) || h.startInstance(inst) != http.StatusTooManyRequests {
+		t.Fatal("running limit not enforced")
+	}
+	inst.created = time.Now().Add(-2 * finishedRetention)
+	if h.startInstance(inst) != http.StatusNotFound {
+		t.Fatal("expired instance started")
 	}
 }
