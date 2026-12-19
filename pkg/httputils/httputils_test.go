@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +95,26 @@ func TestParseUnixTime(t *testing.T) {
 	}
 	if _, err := ParseUnixTime("yesterday"); err == nil {
 		t.Error("ParseUnixTime(yesterday) succeeded")
+	}
+}
+
+func TestDecodeJSONBoundsAndCompleteness(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{"valid", `{"Name":"web"}`, true},
+		{"trailing document", `{} {}`, false},
+		{"trailing garbage", `{}x`, false},
+		{"exact limit", "{}" + strings.Repeat(" ", MaxJSONBodyBytes-2), true},
+		{"oversized whitespace", "{}" + strings.Repeat(" ", MaxJSONBodyBytes-1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req map[string]any
+			if err := DecodeJSON(strings.NewReader(tc.body), &req); (err == nil) != tc.ok {
+				t.Fatalf("DecodeJSON(%s): %v", tc.name, err)
+			}
+		})
 	}
 }

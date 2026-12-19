@@ -47,9 +47,11 @@ type Config struct {
 	HealthPort int
 }
 
-// readHeaderTimeout bounds the request header only: exec, attach, logs and
-// events streams stay open for as long as the client wants.
-const readHeaderTimeout = 30 * time.Second
+// Bound HTTP request reads, not response streams or hijacked connections.
+const (
+	readHeaderTimeout  = 30 * time.Second
+	readRequestTimeout = 60 * time.Second
+)
 
 // Run serves handler on the configured listeners until ctx is cancelled,
 // then shuts them down gracefully. It fails before serving anything when the
@@ -73,6 +75,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 		Handler:           handler,
 		BaseContext:       baseContext,
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readRequestTimeout,
 		// A non-nil, empty map disables HTTP/2: Docker's attach and exec
 		// endpoints hijack the HTTP/1.1 connection.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
@@ -109,7 +112,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 			return err
 		}
 		log.Info().Str("context", "Server").Any("path", cfg.SocketPath).Msg("Serving the Docker API on a unix socket")
-		sock := &http.Server{Handler: handler, BaseContext: baseContext, ReadHeaderTimeout: readHeaderTimeout}
+		sock := &http.Server{Handler: handler, BaseContext: baseContext, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout}
 		servers, listeners = append(servers, sock), append(listeners, l)
 	}
 
@@ -128,7 +131,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 	if err != nil {
 		return err
 	}
-	servers = append(servers, &http.Server{Handler: health, ReadHeaderTimeout: readHeaderTimeout})
+	servers = append(servers, &http.Server{Handler: health, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout})
 	listeners = append(listeners, l)
 
 	errs := make(chan error, len(servers))

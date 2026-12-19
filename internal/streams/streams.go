@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Stream identifiers in a multiplexed stream.
@@ -89,6 +90,12 @@ func Hijack(w http.ResponseWriter, r *http.Request, tty bool) (net.Conn, *bufio.
 	conn, rw, err := hijacker.Hijack()
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to take over the connection: %w", err)
+	}
+
+	// HTTP request deadlines must not constrain an interactive connection.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
 	}
 
 	// HTTP Server.Shutdown does not own hijacked connections.

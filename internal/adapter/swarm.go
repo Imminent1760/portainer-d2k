@@ -46,6 +46,7 @@ import (
 	"github.com/portainer/d2k/internal/errdefs"
 	"github.com/portainer/d2k/internal/filters"
 	"github.com/portainer/d2k/internal/types"
+	"github.com/portainer/d2k/pkg/httputils"
 )
 
 // serviceSwarmID returns the Swarm ID of the service a Deployment runs: the
@@ -187,7 +188,7 @@ func (a *KubernetesDockerAdapter) SwarmUpdateNode(ctx context.Context, id string
 	var req struct {
 		Availability string `json:"Availability"`
 	}
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := httputils.DecodeJSON(body, &req); err != nil {
 		return errdefs.InvalidParameter(fmt.Errorf("invalid node update request: %w", err))
 	}
 
@@ -331,15 +332,15 @@ type swarmServiceSpec struct {
 // SwarmCreateService translates a Swarm ServiceSpec into a Kubernetes Deployment
 // plus a LoadBalancer Service if ports are published.
 func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body io.Reader) (map[string]any, error) {
+	var spec swarmServiceSpec
+	if err := httputils.DecodeJSON(body, &spec); err != nil {
+		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid service spec: %w", err))
+	}
 	defer a.lockIsolation()()
 	a.workloadMu.Lock()
 	defer a.workloadMu.Unlock()
 	if err := a.reconcileIsolationLocked(ctx); err != nil {
 		return nil, err
-	}
-	var spec swarmServiceSpec
-	if err := json.NewDecoder(body).Decode(&spec); err != nil {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid service spec: %w", err))
 	}
 
 	name := sanitiseResourceName(spec.Name)
@@ -1102,15 +1103,15 @@ func (a *KubernetesDockerAdapter) SwarmInspectService(ctx context.Context, id st
 // Docker CLI sends the full ServiceSpec on every update (same as kubectl apply).
 // When provided, the Docker version index must still identify the observed spec.
 func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader, version ...uint64) error {
+	var spec swarmServiceSpec
+	if err := httputils.DecodeJSON(body, &spec); err != nil {
+		return errdefs.InvalidParameter(fmt.Errorf("invalid service update spec: %w", err))
+	}
 	defer a.lockIsolation()()
 	a.workloadMu.Lock()
 	defer a.workloadMu.Unlock()
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
-	}
-	var spec swarmServiceSpec
-	if err := json.NewDecoder(body).Decode(&spec); err != nil {
-		return errdefs.InvalidParameter(fmt.Errorf("invalid service update spec: %w", err))
 	}
 
 	target, err := a.resolveSwarmService(ctx, id)
@@ -1578,16 +1579,16 @@ func (a *KubernetesDockerAdapter) SwarmInspectTask(ctx context.Context, id strin
 
 // SwarmCreateSecret creates a Kubernetes Secret tagged for d2k.
 func (a *KubernetesDockerAdapter) SwarmCreateSecret(ctx context.Context, body io.Reader) (map[string]any, error) {
-	a.workloadMu.Lock()
-	defer a.workloadMu.Unlock()
 	var req struct {
 		Name   string            `json:"Name"`
 		Labels map[string]string `json:"Labels"`
 		Data   string            `json:"Data"` // base64-encoded
 	}
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := httputils.DecodeJSON(body, &req); err != nil {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid secret request: %w", err))
 	}
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 
 	// Docker sends secret Data as a base64-encoded string — decode before storing
 	// so the raw value is available when mounted into containers.
@@ -1709,16 +1710,16 @@ func (a *KubernetesDockerAdapter) SwarmDeleteSecret(ctx context.Context, id stri
 
 // SwarmCreateConfig creates a Kubernetes ConfigMap tagged for d2k.
 func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io.Reader) (map[string]any, error) {
-	a.workloadMu.Lock()
-	defer a.workloadMu.Unlock()
 	var req struct {
 		Name   string            `json:"Name"`
 		Labels map[string]string `json:"Labels"`
 		Data   string            `json:"Data"`
 	}
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := httputils.DecodeJSON(body, &req); err != nil {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid config request: %w", err))
 	}
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 
 	// Kubernetes ConfigMap names must be RFC 1123 subdomains. Sanitise for the
 	// same reason as secrets — Swarm allows underscores, Kubernetes does not.

@@ -1,8 +1,10 @@
 package httputils
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,10 +55,29 @@ func StatusFor(err error) int {
 	}
 }
 
-// ParseJSON decodes the request body into v.
+// MaxJSONBodyBytes accommodates Kubernetes' one-MiB Secret or ConfigMap
+// payload and JSON/base64 overhead without permitting unbounded decoding.
+const MaxJSONBodyBytes = 4 << 20
+
+// DecodeJSON accepts one complete JSON document within the body budget.
+func DecodeJSON(body io.Reader, v any) error {
+	data, err := io.ReadAll(io.LimitReader(body, MaxJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > MaxJSONBodyBytes {
+		return fmt.Errorf("JSON request exceeds %d bytes", MaxJSONBodyBytes)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return io.EOF
+	}
+	return json.Unmarshal(data, v)
+}
+
+// ParseJSON decodes and closes the request body.
 func ParseJSON(r *http.Request, v any) error {
 	defer func() { _ = r.Body.Close() }()
-	return json.NewDecoder(r.Body).Decode(v)
+	return DecodeJSON(r.Body, v)
 }
 
 // ParseFilters decodes the Docker `filters` query parameter and rejects keys
