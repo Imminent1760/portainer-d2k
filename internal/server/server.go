@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/net/netutil"
 
 	"github.com/portainer/d2k/internal/streams"
 )
@@ -49,8 +50,11 @@ type Config struct {
 
 // Bound HTTP request reads, not response streams or hijacked connections.
 const (
-	readHeaderTimeout  = 30 * time.Second
-	readRequestTimeout = 60 * time.Second
+	readHeaderTimeout    = 30 * time.Second
+	readRequestTimeout   = 60 * time.Second
+	maxAPIConnections    = 128
+	maxHealthConnections = 16
+	maxHeaderBytes       = 128 << 10
 )
 
 // Run serves handler on the configured listeners until ctx is cancelled,
@@ -76,6 +80,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 		BaseContext:       baseContext,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readRequestTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 		// A non-nil, empty map disables HTTP/2: Docker's attach and exec
 		// endpoints hijack the HTTP/1.1 connection.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
@@ -86,7 +91,7 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 			return err
 		}
 		log.Warn().Str("context", "Server").Any("addr", l.Addr().String()).Msg("D2K_INSECURE is set: serving the Docker API without TLS or authentication")
-		servers, listeners = append(servers, api), append(listeners, l)
+		servers, listeners = append(servers, api), append(listeners, netutil.LimitListener(l, maxAPIConnections))
 	} else {
 		var tlsConfig *tls.Config
 		var err error
@@ -98,10 +103,12 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 		if err != nil {
 			return fmt.Errorf("mTLS is required (set D2K_INSECURE=true to serve without TLS): %w", err)
 		}
-		l, err := tls.Listen("tcp", fmt.Sprintf(":%d", cfg.TLSPort), tlsConfig)
+		raw, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.TLSPort))
 		if err != nil {
 			return err
 		}
+		// Limit raw connections before TLS so net/http still sees *tls.Conn.
+		l := tls.NewListener(netutil.LimitListener(raw, maxAPIConnections), tlsConfig)
 		log.Info().Str("context", "Server").Any("addr", l.Addr().String()).Msg("Serving the Docker API over mutual TLS")
 		servers, listeners = append(servers, api), append(listeners, l)
 	}
@@ -112,8 +119,8 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 			return err
 		}
 		log.Info().Str("context", "Server").Any("path", cfg.SocketPath).Msg("Serving the Docker API on a unix socket")
-		sock := &http.Server{Handler: handler, BaseContext: baseContext, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout}
-		servers, listeners = append(servers, sock), append(listeners, l)
+		sock := &http.Server{Handler: handler, BaseContext: baseContext, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout, MaxHeaderBytes: maxHeaderBytes}
+		servers, listeners = append(servers, sock), append(listeners, netutil.LimitListener(l, maxAPIConnections))
 	}
 
 	health := http.NewServeMux()
@@ -131,8 +138,8 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 	if err != nil {
 		return err
 	}
-	servers = append(servers, &http.Server{Handler: health, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout})
-	listeners = append(listeners, l)
+	servers = append(servers, &http.Server{Handler: health, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout, MaxHeaderBytes: maxHeaderBytes})
+	listeners = append(listeners, netutil.LimitListener(l, maxHealthConnections))
 
 	errs := make(chan error, len(servers))
 	for i, srv := range servers {
@@ -158,7 +165,9 @@ func shutdown(servers []*http.Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	for _, srv := range servers {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 }
 

@@ -148,7 +148,7 @@ func New(a *adapter.KubernetesDockerAdapter, namespace string, swarmMode bool) h
 		mux.ServeHTTP(w, r)
 	})
 
-	return middleware.Logging(middleware.RequestID(handler))
+	return middleware.Logging(middleware.RequestID(limitRequests(handler)))
 }
 
 // apiVersionPrefix matches the API version prefix Docker clients send, e.g. "/v1.52".
