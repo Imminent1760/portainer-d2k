@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -27,17 +28,27 @@ func TestExecWaitsForAStartingContainer(t *testing.T) {
 		t.Fatalf("start = %d %s", rec.Code, rec.Body)
 	}
 
+	ctx := context.Background()
+	pods, err := client.CoreV1().Pods("d2k").List(ctx, metav1.ListOptions{LabelSelector: "app=web"})
+	if err != nil || len(pods.Items) != 1 {
+		t.Fatalf("expected original direct-run Pod: %v, %v", pods, err)
+	}
+	pod := pods.Items[0]
+	updated := make(chan error, 1)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		_, _ = client.CoreV1().Pods("d2k").Create(context.Background(), &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: "d2k", Labels: map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}, CreationTimestamp: metav1.Now()},
-			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
-			}}},
-		}, metav1.CreateOptions{})
+		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+		}}}
+		_, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &pod, metav1.UpdateOptions{})
+		updated <- err
 	}()
 	if rec := do(t, h, "POST", "/containers/web/exec", `{"Cmd":["true"]}`); rec.Code != http.StatusCreated {
 		t.Fatalf("exec on a starting container = %d %s, want 201 once it runs", rec.Code, rec.Body)
+	}
+	if err := <-updated; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -57,6 +68,7 @@ func TestWaitAfterStartWaitsForTheRun(t *testing.T) {
 		pods, _ := client.CoreV1().Pods("d2k").List(context.Background(), metav1.ListOptions{LabelSelector: "app=job"})
 		for _, p := range pods.Items {
 			p.Status = corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "job",
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3, StartedAt: metav1.Now(), FinishedAt: metav1.Now()}},
 			}}}
 			_, _ = client.CoreV1().Pods("d2k").UpdateStatus(context.Background(), &p, metav1.UpdateOptions{})
@@ -80,9 +92,21 @@ func TestExecRefusesARestartingContainer(t *testing.T) {
 		t.Fatalf("start = %d %s", rec.Code, rec.Body)
 	}
 	ctx := context.Background()
+	dep, err := client.AppsV1().Deployments("d2k").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := client.AppsV1().ReplicaSets("d2k").Create(ctx, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "web-rs", Namespace: "d2k", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dep, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+	}}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	pod, err := client.CoreV1().Pods("d2k").Create(ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: "d2k", Labels: map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}, CreationTimestamp: metav1.Now()},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: "d2k", Labels: dep.Spec.Template.Labels, CreationTimestamp: metav1.Now(), OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}},
+		Spec:       *dep.Spec.Template.Spec.DeepCopy(),
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 		}}},
 	}, metav1.CreateOptions{})
@@ -100,6 +124,7 @@ func TestExecRefusesARestartingContainer(t *testing.T) {
 
 	// The container crashes; the kubelet backs off before restarting it.
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:                 "web",
 		RestartCount:         1,
 		State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
 		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2, FinishedAt: metav1.Now()}},

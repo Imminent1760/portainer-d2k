@@ -256,7 +256,8 @@ func TestInspectReportsRestartCount(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace,
 		Labels: map[string]string{"app": "web", types.LabelManagedBy: types.LabelManagedByValue}}}
 	bindLifecycleFixture(t, a, pod, "web")
-	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+	pod, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	pod.Status = corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{

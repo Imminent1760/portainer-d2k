@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/portainer/d2k/internal/types"
 )
@@ -26,7 +27,8 @@ func nodeWithImages(name string, images ...corev1.ContainerImage) *corev1.Node {
 
 func usedPod(namespace, name, app, image, imageID string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{"app": app, types.LabelManagedBy: types.LabelManagedByValue}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: k8stypes.UID(name + "-uid"), Labels: map[string]string{"app": app, types.LabelManagedBy: types.LabelManagedByValue}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: app, Image: image}}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
 			Name: app, Image: image, ImageID: imageID,
 		}}},
@@ -114,12 +116,10 @@ func TestListUsedImages(t *testing.T) {
 // Portainer show the image as used.
 func TestContainerNamesItsImage(t *testing.T) {
 	nginx := corev1.ContainerImage{Names: []string{"docker.io/library/nginx@" + nginxDigest, "docker.io/library/nginx:alpine"}, SizeBytes: 26354394}
-	a, _ := newTestAdapter(t, []runtime.Object{
-		nodeWithImages("node-1", nginx),
-		stoppedContainer("web", "nginx:alpine"),
-		usedPod(testNamespace, "web-1", "web", "nginx:alpine", "docker.io/library/nginx@"+nginxDigest),
-		stoppedContainer("idle", "nginx:alpine"),
-	}...)
+	web := stoppedContainer("web", "nginx:alpine")
+	pod := usedPod(testNamespace, "web-1", "web", "nginx:alpine", "docker.io/library/nginx@"+nginxDigest)
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(web, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
+	a, _ := newTestAdapter(t, nodeWithImages("node-1", nginx), web, pod, stoppedContainer("idle", "nginx:alpine"))
 
 	containers, err := a.ListContainers(context.Background(), true)
 	if err != nil {
@@ -145,7 +145,9 @@ func TestContainerNamesItsImage(t *testing.T) {
 func TestBareRuntimeDigestAndManagedImage(t *testing.T) {
 	p := usedPod(testNamespace, "web-pod", "web", "nginx:alpine", "containerd://"+nginxDigest)
 	p.Status.ContainerStatuses = append([]corev1.ContainerStatus{{Name: "sidecar", Image: "redis:7", ImageID: "docker.io/library/redis@" + redisDigest}}, p.Status.ContainerStatuses...)
-	a, _ := newTestAdapter(t, stoppedContainer("web", "nginx:alpine"), p)
+	web := stoppedContainer("web", "nginx:alpine")
+	p.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(web, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
+	a, _ := newTestAdapter(t, web, p)
 	images, err := a.ListUsedImages(context.Background())
 	if err != nil {
 		t.Fatal(err)

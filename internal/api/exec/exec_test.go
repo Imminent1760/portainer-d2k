@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/portainer/d2k/internal/adapter"
 	"github.com/portainer/d2k/internal/streams"
@@ -56,7 +60,14 @@ func TestUnknownExecIsNotFound(t *testing.T) {
 // after the exec was created, before it takes over the connection: 409 and
 // 404, which `docker exec` reports as an error from the daemon.
 func TestStartRefusesAContainerThatIsNotRunning(t *testing.T) {
-	a := adapter.NewWithClient(fake.NewClientset(), "d2k")
+	client := fake.NewClientset()
+	client.PrependReactor("create", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if obj, err := meta.Accessor(action.(k8stesting.CreateAction).GetObject()); err == nil && obj.GetUID() == "" {
+			obj.SetUID(uuid.NewUUID())
+		}
+		return false, nil, nil
+	})
+	a := adapter.NewWithClient(client, "d2k")
 	ctx := context.Background()
 	if _, _, err := a.CreateContainer(ctx, adapter.RunOptions{Name: "web", Image: "nginx"}); err != nil {
 		t.Fatal(err)
