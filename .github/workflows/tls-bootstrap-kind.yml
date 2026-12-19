@@ -10,7 +10,7 @@ permissions:
 jobs:
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
@@ -45,3 +45,8 @@ jobs:
           CLUSTER: d2k-tls
           D2K_DISPOSABLE_KIND: "1"
         run: bash test/e2e/tls-projection.sh
+      - name: Actual health controller graceful process lifecycle
+        env:
+          CLUSTER: d2k-tls
+          D2K_DISPOSABLE_KIND: "1"
+        run: bash test/e2e/health-daemon.sh

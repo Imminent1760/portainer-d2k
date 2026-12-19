@@ -14,7 +14,7 @@ mkdir "$WORKDIR/candidate"
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -tags livek8s -o "$WORKDIR/candidate/d2k-test" ./cmd)
 cat >"$WORKDIR/candidate/Dockerfile" <<'DOCKER'
 FROM d2k:api-ingress
-COPY d2k-test /d2k-test
+COPY --chmod=0555 d2k-test /d2k-test
 ENTRYPOINT ["/d2k-test", "-test.run=^TestServeIsolationCandidate$", "-test.v", "-test.timeout=0"]
 DOCKER
 docker build -t d2k:isolation-candidate "$WORKDIR/candidate"

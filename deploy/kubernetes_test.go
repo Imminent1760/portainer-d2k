@@ -110,6 +110,9 @@ func TestManifestInstallsDockerHostMode(t *testing.T) {
 
 func TestPrivateSingleWriterInstall(t *testing.T) {
 	d := d2kDeployment(t)
+	if d.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *d.Spec.Template.Spec.TerminationGracePeriodSeconds < 45 {
+		t.Fatal("daemon needs time for HTTP shutdown and controller Lease cleanup")
+	}
 	if d.Spec.Replicas == nil || *d.Spec.Replicas != 1 || d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		t.Fatal("the shipped daemon must use a single replica and non-overlapping planned rollouts")
 	}

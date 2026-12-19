@@ -199,6 +199,8 @@ spec:
         d2k.portainer.io/component: daemon
     spec:
       serviceAccountName: d2k
+      # Allow preStop, bounded HTTP shutdown and controller gate/Lease cleanup.
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

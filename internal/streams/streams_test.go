@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -154,5 +155,27 @@ func TestHijackClosesOnDaemonCancellation(t *testing.T) {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("daemon cancellation left hijack blocked")
+	}
+}
+
+func TestBlockedHijackedWriteTimesOut(t *testing.T) {
+	server, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	conn := &lifetimeConn{Conn: server, stop: func() bool { return true }}
+	defer func() { _ = conn.Close() }()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("client never reads"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() || time.Since(start) < 29*time.Second {
+			t.Fatalf("blocked write did not reach its configured deadline: %v", err)
+		}
+	case <-time.After(40 * time.Second):
+		t.Fatal("blocked output was not bounded")
 	}
 }

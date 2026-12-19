@@ -182,3 +182,9 @@ invalid_projection() {
 }
 invalid_projection '{"data":{"ca.crt":"aW52YWxpZC1jYQ=="}}' 'load client CA: no certificates'
 invalid_projection '{"data":{"tls.key":null}}' 'read TLS material:'
+
+# Exercise the exact daemon and original process, not a fake listener.
+eventually_ping "$next" "$next"
+python3 -u "$ROOT/test/e2e/api-budgets.py" 26783 "$next"
+eventually_ping "$next" "$next"
+[[ "$(identity)" == "$original" ]]

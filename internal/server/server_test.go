@@ -400,3 +400,16 @@ func TestTLSRotationRequiresNewHandshakeButDoesNotRevokeEstablishedConnection(t 
 		t.Fatal("old credentials opened a new TLS connection after rotation")
 	}
 }
+
+func TestRunDoesNotListenAfterStartupCancellation(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Run(ctx, Config{Insecure: true, Port: l.Addr().(*net.TCPAddr).Port, HealthPort: freePort(t)}, ok); err != nil {
+		t.Fatalf("cancelled startup attempted to bind a listener: %v", err)
+	}
+}

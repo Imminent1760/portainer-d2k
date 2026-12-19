@@ -232,7 +232,8 @@ func serve(allowIsolation bool) {
 			case <-ctx.Done():
 			case <-a.HealthManagerDone():
 				if ctx.Err() == nil {
-					log.Fatal().Msg("Swarm health controller lost leadership")
+					log.Error().Msg("Swarm health controller lost leadership; withdrawing API")
+					stop()
 				}
 			}
 		}()

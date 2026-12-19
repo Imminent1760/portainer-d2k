@@ -61,6 +61,9 @@ const (
 // then shuts them down gracefully. It fails before serving anything when the
 // TLS material cannot be loaded.
 func Run(ctx context.Context, cfg Config, handler http.Handler) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	handler = streams.WithLifetime(ctx, handler)
@@ -141,6 +144,9 @@ func Run(ctx context.Context, cfg Config, handler http.Handler) error {
 	servers = append(servers, &http.Server{Handler: health, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readRequestTimeout, MaxHeaderBytes: maxHeaderBytes})
 	listeners = append(listeners, netutil.LimitListener(l, maxHealthConnections))
 
+	if ctx.Err() != nil {
+		return nil
+	}
 	errs := make(chan error, len(servers))
 	for i, srv := range servers {
 		go func() {

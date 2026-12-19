@@ -14,7 +14,7 @@ connect_pid=
 check() {
 	local name=$1
 	shift
-	if reconnect && "$@" >/dev/null 2>&1; then
+	if { [ "$1" = connect ] || [ "$1" = k ] || reconnect; } && "$@" >/dev/null 2>&1; then
 		echo "PASS   $name"
 		pass=$((pass + 1))
 	else
