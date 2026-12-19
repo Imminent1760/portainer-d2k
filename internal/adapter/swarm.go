@@ -2249,7 +2249,7 @@ func (a *KubernetesDockerAdapter) swarmServiceEndpoint(ctx context.Context, d ap
 				// associate the IP with the namespace network name.
 				// NetworkID matches Spec.Networks[].Target so Portainer associates the IP
 				// with the service network in the detail panel.
-				"NetworkID": networkIDForName(name, a.namespace),
+				"NetworkID": networkIDForName(d.Name, a.namespace),
 				"Addr":      cidr,
 			},
 		}
