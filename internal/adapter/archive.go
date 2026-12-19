@@ -73,6 +73,9 @@ func (a *KubernetesDockerAdapter) CopyToContainer(ctx context.Context, nameOrID,
 		return err
 	}
 
+	a.directRunMu.Lock()
+	defer a.directRunMu.Unlock()
+
 	// Build each new immutable Secret from the currently committed template.
 	// The Deployment's resourceVersion is the commit point. A failed or
 	// ambiguous update cannot change the files of an existing Pod or of a

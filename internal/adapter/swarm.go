@@ -1741,7 +1741,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io
 			if _, isStackConfig := req.Labels["com.docker.stack.namespace"]; isStackConfig {
 				existing, getErr := a.client.CoreV1().ConfigMaps(a.namespace).Get(ctx, k8sName, metav1.GetOptions{})
 				if getErr != nil || !swarmUserObject(existing.ObjectMeta) || swarmObjectName(existing.ObjectMeta) != req.Name ||
-					existing.Labels["com.docker.stack.namespace"] != req.Labels["com.docker.stack.namespace"] || !(maps.Equal(existing.Data, cm.Data) && len(existing.BinaryData) == 0) {
+					existing.Labels["com.docker.stack.namespace"] != req.Labels["com.docker.stack.namespace"] || !maps.Equal(existing.Data, cm.Data) || len(existing.BinaryData) != 0 {
 					return nil, errdefs.Conflict(fmt.Errorf("config %q already exists with different identity or content", k8sName))
 				}
 				return map[string]any{"ID": swarmID(string(existing.UID))}, nil

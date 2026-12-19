@@ -264,6 +264,11 @@ func compileIsolationPolicies(namespace string, records []networkRecord, deploym
 			return nil, fmt.Errorf("workload %q lacks a unique isolation identity", d.Name)
 		}
 		seen[token] = true
+		// Foreground deletion can retain the Deployment while its Pods
+		// terminate. Never restore revoked grants for that identity.
+		if d.DeletionTimestamp != nil {
+			continue
+		}
 		if d.Spec.Template.Spec.HostNetwork {
 			return nil, fmt.Errorf("workload %q uses host networking", d.Name)
 		}

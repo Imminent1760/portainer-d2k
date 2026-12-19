@@ -714,6 +714,8 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 // Returns an error if the Deployment is managed by the Swarm layer — use docker service rm instead.
 func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name string) error {
 	defer a.lockIsolation()()
+	a.directRunMu.Lock()
+	defer a.directRunMu.Unlock()
 	resolved, err := a.resolveDeploymentName(ctx, name)
 	if err != nil {
 		return err
@@ -735,20 +737,29 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	// From here the removal runs to the end even if the client goes (Ctrl-C):
 	// stopping between steps would leave the container's Services behind.
 	// Only the wait for its pods to die ends with the client.
-	steps := context.WithoutCancel(ctx)
+	steps, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	// Capture Pod identities before deleting their controller. A ReplicaSet
+	// may be garbage-collected before its Pods become visible as deleting.
+	owned, err := a.lifecyclePods(steps, d)
+	if err != nil {
+		return err
+	}
 	if err := a.revokeIsolationMembership(steps, *d, nil); err != nil {
 		return err
 	}
 	// In isolation mode, let owner-reference garbage collection retire Pods.
 	// Label-only deletion can kill a different workload after name reuse.
 	if a.isolation == nil && runsAsPod(*d) {
-		a.killRunOncePods(steps, d)
+		if err := a.killRunOncePods(steps, d); err != nil {
+			return err
+		}
 	}
 
 	if err := a.verifyIsolationMutation(steps); err != nil {
 		return err
 	}
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
+	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{PropagationPolicy: ptr(metav1.DeletePropagationForeground), Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
 		return fmt.Errorf("unable to delete deployment %q: %w", resolved, err)
 	}
 
@@ -756,32 +767,39 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	a.deleteContainerService(steps, serviceName(resolved), d)
 	a.deleteContainerService(steps, publishedServiceName(resolved), d)
 
-	if a.isolation == nil {
-		a.killPods(ctx, d)
+	if err := a.reconcileIsolationLocked(steps); err != nil {
+		return err
 	}
-	return a.reconcileIsolationLocked(steps)
+	return a.killPods(ctx, d, owned.Items)
 }
 
 // killRunOncePods deletes a run-once container's pods with a 1 s grace
 // period before its Deployment goes. The kubelet stops a pod with the grace
 // period of the first delete it sees, and the garbage collector's would be
 // the full stop grace period. Nothing replaces these pods.
-func (a *KubernetesDockerAdapter) killRunOncePods(ctx context.Context, d *appsv1.Deployment) {
+func (a *KubernetesDockerAdapter) killRunOncePods(ctx context.Context, d *appsv1.Deployment) error {
+	ctx, err := a.pinIsolationMutation(ctx, d, dockerName(*d))
+	if err != nil {
+		return err
+	}
 	grace := int64(1)
 	pods := a.client.CoreV1().Pods(a.namespace)
-	list, err := pods.List(ctx, podsOf(d.Name))
+	list, err := a.lifecyclePods(ctx, d)
 	if err != nil {
-		return
+		return err
 	}
 	for _, p := range list.Items {
-		if p.UID == "" || p.DeletionTimestamp != nil {
+		if p.DeletionTimestamp != nil {
 			continue
 		}
-		owned, err := a.podOwnedByDeployment(ctx, d, p)
-		if err == nil && owned {
-			_ = pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}})
+		if err := a.verifyIsolationMutation(ctx); err != nil {
+			return err
+		}
+		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !errors.IsNotFound(err) {
+			return err
 		}
 	}
+	return nil
 }
 
 // stopGracePeriod is the grace period docker stop -t timeout gives a
@@ -793,41 +811,56 @@ func stopGracePeriod(timeout int) int64 {
 	return max(int64(timeout), 1)
 }
 
-// killPods cuts the grace period of a removed container's pods to 1 s, as
-// Docker's rm -f kills the container, and waits until they are gone: the
-// garbage collector deletes them with their stop grace period. A kubelet
-// that has already begun stopping a pod keeps the longer one.
-func (a *KubernetesDockerAdapter) killPods(ctx context.Context, d *appsv1.Deployment) {
-	// Not 0: that removes the pod from the API before the kubelet has killed
-	// its container, so its volumes would be released while it still runs.
+// killPods waits for foreground removal of the original Deployment and its
+// verified Pods. An old ReplicaSet can vanish before its Pods, so retain
+// their UIDs rather than rediscovering ownership only after deletion.
+func (a *KubernetesDockerAdapter) killPods(ctx context.Context, d *appsv1.Deployment, initial []corev1.Pod) error {
 	grace := int64(1)
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(corev1.DefaultTerminationGracePeriodSeconds+30)*time.Second)
 	defer cancel()
 	pods := a.client.CoreV1().Pods(a.namespace)
+	known := map[k8stypes.UID]string{}
+	for _, p := range initial {
+		known[p.UID] = p.Name
+	}
 	for {
-		list, err := pods.List(ctx, podsOf(d.Name))
-		if err != nil || len(list.Items) == 0 {
-			return
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("waiting for container %q removal: %w", d.Name, err)
 		}
-		remaining := false
+		list, err := a.lifecyclePods(ctx, d)
+		if err != nil {
+			return err
+		}
 		for _, p := range list.Items {
-			owned, err := a.podOwnedByDeployment(ctx, d, p)
-			if err != nil || !owned || p.UID == "" {
+			known[p.UID] = p.Name
+		}
+		for uid, name := range known {
+			p, err := pods.Get(ctx, name, metav1.GetOptions{})
+			if errors.IsNotFound(err) || err == nil && p.UID != uid {
+				delete(known, uid)
 				continue
 			}
-			remaining = true
-			// Only a pod the collector is deleting: its ReplicaSet, which d2k
-			// may not touch, would replace one deleted before.
-			if g := p.DeletionGracePeriodSeconds; p.DeletionTimestamp != nil && (g == nil || *g > grace) {
-				_ = pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}})
+			if err != nil {
+				return err
+			}
+			// Only shorten a Pod already being deleted; its ReplicaSet
+			// could otherwise replace it. Never delete a successor UID.
+			if p.DeletionTimestamp != nil && (p.DeletionGracePeriodSeconds == nil || *p.DeletionGracePeriodSeconds > grace) {
+				if err := pods.Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !errors.IsNotFound(err) {
+					return err
+				}
 			}
 		}
-		if !remaining {
-			return
+		current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, d.Name, metav1.GetOptions{})
+		if err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+		if len(known) == 0 && (errors.IsNotFound(err) || current.UID != d.UID) {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return fmt.Errorf("waiting for container %q removal: %w", d.Name, ctx.Err())
 		case <-time.After(500 * time.Millisecond):
 		}
 	}

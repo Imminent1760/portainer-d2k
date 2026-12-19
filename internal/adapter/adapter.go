@@ -77,6 +77,10 @@ type KubernetesDockerAdapter struct {
 	// wait: NewWithClient's adapter, whose fake clientset runs no pods.
 	startWait time.Duration
 
+	// Serialize direct Pod creation and stopped-template copy/retirement
+	// within this adapter. Kubernetes still has no cross-object transaction.
+	directRunMu sync.Mutex
+
 	// dryRunPod submits a pod as a server-side dry run (checkAdmission). Nil
 	// skips the check: NewWithClient's fake clientset would store the pod.
 	dryRunPod func(context.Context, *corev1.Pod) ([]string, error)

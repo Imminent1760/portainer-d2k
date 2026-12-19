@@ -53,9 +53,11 @@ func runPodName(d *appsv1.Deployment) string {
 
 // startPod runs a new pod for the container, replacing any previous one.
 func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deployment) error {
-	// Serialize direct-Pod starts against other starts, membership changes,
-	// and removal in isolation mode. Do not hold the lock during waitForStart.
+	// Serialize direct-Pod starts against template copy and removal in both
+	// modes. Do not hold these locks during waitForStart.
 	defer a.lockIsolation()()
+	a.directRunMu.Lock()
+	defer a.directRunMu.Unlock()
 	ctx, err := a.pinIsolationMutation(ctx, d, dockerName(*d))
 	if err != nil {
 		return err
@@ -87,7 +89,7 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 			Labels:      tmpl.Labels,
 			Annotations: tmpl.Annotations,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: ptr(true),
+				APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: ptr(true), BlockOwnerDeletion: ptr(true),
 			}},
 		},
 		Spec: tmpl.Spec,

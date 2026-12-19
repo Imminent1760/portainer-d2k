@@ -32,9 +32,21 @@ func TestEventsReportARemovedRunningContainerDead(t *testing.T) {
 			pods := client.CoreV1().Pods(testNamespace)
 			if list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: "app=web"}); err != nil || len(list.Items) == 0 {
 				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-a", Namespace: testNamespace, Labels: managedLabels("web")}}
+				bindLifecycleFixture(t, a, p, "web")
 				if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
+				// The fake Deployment controller does not garbage-collect Pods.
+				client.PrependReactor("delete", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+					podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+					obj, err := client.Tracker().Get(podsGVR, testNamespace, p.Name)
+					if err != nil {
+						return true, nil, err
+					}
+					stopping := obj.(*corev1.Pod).DeepCopy()
+					stopping.DeletionTimestamp = ptr(metav1.Now())
+					return false, nil, client.Tracker().Update(podsGVR, stopping, testNamespace)
+				})
 			}
 			setStatus(t, a, podOf(t, a, "web"), corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
 

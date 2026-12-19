@@ -1112,7 +1112,14 @@ func TestRemoveKillsThePodAtOnce(t *testing.T) {
 			podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
 			// The garbage collector deletes the pods of a deleted Deployment
 			// with their own grace period.
-			client.PrependReactor("delete", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			client.PrependReactor("delete", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				opts := action.(k8stesting.DeleteAction).GetDeleteOptions()
+				if opts.PropagationPolicy == nil || *opts.PropagationPolicy != metav1.DeletePropagationForeground {
+					t.Error("removal did not use foreground garbage collection")
+				}
+				if err := client.Tracker().Delete(appsv1.SchemeGroupVersion.WithResource("replicasets"), testNamespace, rs.Name); err != nil {
+					t.Error(err)
+				}
 				list, _ := client.Tracker().List(podsGVR, corev1.SchemeGroupVersion.WithKind("Pod"), testNamespace)
 				for _, p := range list.(*corev1.PodList).Items {
 					p.DeletionTimestamp, p.DeletionGracePeriodSeconds = ptr(metav1.Now()), &grace
@@ -1597,7 +1604,9 @@ func TestKillRunOncePodsPreservesForeignOwner(t *testing.T) {
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	a.killRunOncePods(ctx, d)
+	if err := a.killRunOncePods(ctx, d); err != nil {
+		t.Fatal(err)
+	}
 	pods, err = client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db"))
 	if err != nil || len(pods.Items) != 1 || pods.Items[0].UID != p.UID {
 		t.Fatalf("expected only the foreign pod to remain: %v, %v", pods, err)
