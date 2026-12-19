@@ -1632,3 +1632,32 @@ func TestResolveAmbiguousDockerName(t *testing.T) {
 		t.Fatalf("exact ID resolution failed: %v, %v", got, err)
 	}
 }
+
+func TestConcurrentRenameReservesOneName(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	mustCreate(t, a, RunOptions{Name: "one", Image: "nginx"})
+	mustCreate(t, a, RunOptions{Name: "two", Image: "nginx"})
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for _, name := range []string{"one", "two"} {
+		go func() {
+			<-start
+			results <- a.RenameContainer(context.Background(), name, "shared")
+		}()
+	}
+	close(start)
+	successes, conflicts := 0, 0
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			successes++
+		case errdefs.IsConflict(err):
+			conflicts++
+		default:
+			t.Fatalf("unexpected rename result: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("rename results: %d successful, %d conflicting", successes, conflicts)
+	}
+}

@@ -451,6 +451,8 @@ Each release publishes a versioned image (`portainer/d2k:<version>`) and a GitHu
 
 Both modes use a namespace-scoped Role and a ClusterRole (below).
 
+Run one active d2k API writer per managed namespace, including during upgrades. Name reservation and direct-run/copy serialization are local to an adapter instance; they do not form a distributed transaction across overlapping daemon instances or native Kubernetes writers. Native workloads should use a separate namespace. Ambiguous Docker-visible names are refused rather than resolved arbitrarily.
+
 | Resource | Verbs |
 |---|---|
 | deployments | get, list, watch, create, update, patch, delete |

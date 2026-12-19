@@ -332,6 +332,8 @@ type swarmServiceSpec struct {
 // plus a LoadBalancer Service if ports are published.
 func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body io.Reader) (map[string]any, error) {
 	defer a.lockIsolation()()
+	a.nameMu.Lock()
+	defer a.nameMu.Unlock()
 	if err := a.reconcileIsolationLocked(ctx); err != nil {
 		return nil, err
 	}
@@ -343,6 +345,17 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	name := sanitiseResourceName(spec.Name)
 	if name == "" {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("service Name is required"))
+	}
+	// A renamed standalone container can reserve this Docker-visible name
+	// without occupying the service's Kubernetes Deployment name.
+	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	if err != nil {
+		return nil, fmt.Errorf("unable to list deployments: %w", err)
+	}
+	for _, existing := range deployments.Items {
+		if dockerName(existing) == name && (existing.Name != name || existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue) {
+			return nil, errdefs.Conflict(fmt.Errorf("name %q conflicts with an existing container", spec.Name))
+		}
 	}
 
 	var warnings []string
@@ -832,7 +845,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			}
 			// Only a Swarm service may be updated in place; never overwrite a
 			// standalone container or a workload d2k does not manage.
-			if existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+			if existing.UID == "" || existing.DeletionTimestamp != nil || existing.Labels[types.LabelManagedBy] != types.LabelManagedByValue || existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 				return nil, errdefs.Conflict(fmt.Errorf("name %q conflicts with an existing object", spec.Name))
 			}
 			if a.isolation != nil {
