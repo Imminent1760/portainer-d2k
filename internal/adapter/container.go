@@ -505,15 +505,12 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	if runsAsPod(*d) {
 		return a.stopPod(ctx, d, timeout)
 	}
-	if getErr == nil && (d.Spec.Replicas == nil || *d.Spec.Replicas == 0) {
-		// Stopped, and no pod left to wait for: as Docker, change nothing.
-		list, err := a.lifecyclePods(ctx, d)
-		if err != nil {
-			return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
-		}
-		if len(list.Items) == 0 {
-			return errdefs.NotModified(fmt.Errorf("container %q is not running", name))
-		}
+	initial, err := a.lifecyclePods(ctx, d)
+	if err != nil {
+		return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
+	}
+	if (d.Spec.Replicas == nil || *d.Spec.Replicas == 0) && len(initial.Items) == 0 {
+		return errdefs.NotModified(fmt.Errorf("container %q is not running", name))
 	}
 	if err := a.scaleDeployment(ctx, name, 0); err != nil {
 		return err
@@ -533,6 +530,7 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 		if err != nil {
 			return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
 		}
+		initial.Items = append(initial.Items, list.Items...)
 		for _, p := range list.Items {
 			if err := a.verifyIsolationMutation(ctx); err != nil {
 				return err
@@ -542,7 +540,10 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 			}
 		}
 	}
-	code, log, ok := a.waitForPodsGoneKeepingLog(ctx, resolved, time.Duration(grace+30)*time.Second)
+	code, log, ok, err := a.waitForPodsGoneKeepingLog(ctx, d, initial.Items, true, time.Duration(grace+30)*time.Second)
+	if err != nil {
+		return err
+	}
 	updates := map[string]*string{}
 	if ok {
 		updates[types.AnnotationExitCode] = &code
@@ -719,8 +720,7 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 	// As Docker's restart does, return once the container runs again:
 	// clients that list containers right after, as compose pause and port
 	// do, skip one that is still starting.
-	a.waitUntilRunStarted(ctx, resolved, restartStartTimeout)
-	return nil
+	return a.waitUntilRunStarted(ctx, resolved, restartStartTimeout)
 }
 
 // RemoveContainer implements docker rm: deletes the Deployment and its associated Service (if any).

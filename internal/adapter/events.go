@@ -272,7 +272,10 @@ func (a *KubernetesDockerAdapter) finishRestarts(ctx context.Context, deps []app
 			if g := d.Spec.Template.Spec.TerminationGracePeriodSeconds; g != nil {
 				grace = *g
 			}
-			a.waitForPodsGone(ctx, d.Name, time.Duration(grace+30)*time.Second)
+			if _, _, _, err := a.waitForPodsGoneKeepingLog(operationCtx, &d, nil, true, time.Duration(grace+30)*time.Second); err != nil {
+				log.Warn().Err(err).Str("container", d.Name).Msg("Unable to establish that the stopped run is gone")
+				return
+			}
 			// The d2k a rollout replaces may have finished it meanwhile.
 			now, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, d.Name, metav1GetOptions())
 			if err != nil || now.UID != d.UID || now.Annotations[types.AnnotationRestarting] != d.Annotations[types.AnnotationRestarting] {
@@ -299,7 +302,7 @@ func (a *KubernetesDockerAdapter) clearRestarting(ctx context.Context, name stri
 type autoRemoveRunKey struct{}
 
 func (a *KubernetesDockerAdapter) scheduleAutoRemove(ctx context.Context, known map[string]*appsv1.Deployment, m events.Message) {
-	if m.Type != events.ContainerEventType || (m.Action != events.ActionDie && m.Action != events.ActionStop) {
+	if m.Type != events.ContainerEventType || (m.Action != events.ActionDie && m.Action != events.ActionStop && m.Action != events.ActionStart) {
 		return
 	}
 	for _, d := range known {

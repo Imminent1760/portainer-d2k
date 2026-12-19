@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/util/retry"
 
@@ -70,8 +71,12 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 	if err != nil {
 		return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 	}
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	if target == "" {
+		return errdefs.Conflict(fmt.Errorf("container %q has no unambiguous application container", d.Name))
+	}
 	// As in Docker, a container that is running, or starting, keeps its run.
-	if slices.ContainsFunc(previous.Items, func(p corev1.Pod) bool { return p.DeletionTimestamp == nil && !podEnded(p) }) {
+	if slices.ContainsFunc(previous.Items, func(p corev1.Pod) bool { return p.DeletionTimestamp == nil && !podEnded(p, target) }) {
 		return nil
 	}
 
@@ -110,7 +115,7 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 			if !owned || existing.UID == "" {
 				return errdefs.Conflict(fmt.Errorf("direct Pod name is occupied by a foreign workload"))
 			}
-			if existing.DeletionTimestamp == nil && !podEnded(*existing) {
+			if existing.DeletionTimestamp == nil && !podEnded(*existing, target) {
 				return nil
 			}
 		} else {
@@ -147,12 +152,21 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 // pod to end and records its exit code. A pod that has ended is kept, with
 // its logs.
 func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deployment, timeout *int) error {
+	a.directRunMu.Lock()
+	defer a.directRunMu.Unlock()
+	if err := a.verifyIsolationMutation(ctx); err != nil {
+		return err
+	}
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	if target == "" {
+		return errdefs.Conflict(fmt.Errorf("container %q has no unambiguous application container", d.Name))
+	}
 	pods := a.client.CoreV1().Pods(a.namespace)
 	list, err := a.lifecyclePods(ctx, d)
 	if err != nil {
 		return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 	}
-	if !slices.ContainsFunc(list.Items, func(p corev1.Pod) bool { return !podEnded(p) }) {
+	if !slices.ContainsFunc(list.Items, func(p corev1.Pod) bool { return !podEnded(p, target) }) {
 		// Not running: as Docker, change nothing.
 		return errdefs.NotModified(fmt.Errorf("container %q is not running", d.Name))
 	}
@@ -163,13 +177,15 @@ func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deploym
 	if timeout != nil && *timeout >= 0 {
 		grace = stopGracePeriod(*timeout)
 	}
-	exitCode, log := "", ""
+	var active []corev1.Pod
+	log := ""
 	for _, p := range list.Items {
-		if podEnded(p) {
+		if podEnded(p, target) {
 			continue
 		}
 		// The log goes with the pod: keep its end, as for a Deployment's.
-		if tail, ok := a.logTail(ctx, p.Name); ok {
+		active = append(active, p)
+		if tail, ok := a.logTail(ctx, &p, target); ok {
 			log = mergeLogTail(log, tail)
 		}
 		if err := a.verifyIsolationMutation(ctx); err != nil {
@@ -178,10 +194,12 @@ func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deploym
 		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("unable to stop the pod of %q: %w", d.Name, err)
 		}
-		if code, ok := a.waitForPodGone(ctx, p.Name, time.Duration(grace+30)*time.Second, &log); ok {
-			exitCode = code
-		}
 	}
+	exitCode, finalLog, _, err := a.waitForPodsGoneKeepingLog(ctx, d, active, false, time.Duration(grace+30)*time.Second)
+	if err != nil {
+		return err
+	}
+	log = mergeLogTail(log, finalLog)
 	updates := map[string]*string{types.AnnotationStoppedAt: ptr(time.Now().UTC().Format(time.RFC3339Nano))}
 	if exitCode != "" {
 		updates[types.AnnotationExitCode] = &exitCode
@@ -197,62 +215,72 @@ func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deploym
 	return err
 }
 
-// waitForPodGone waits until the pod is deleted, and returns its container's
-// exit code if it saw one. It updates *log with the end of the pod's log
-// while the pod lasts.
-func (a *KubernetesDockerAdapter) waitForPodGone(ctx context.Context, name string, timeout time.Duration, log *string) (string, bool) {
+// Wait for the observed Pod UIDs, even if their ReplicaSet disappears.
+// In replicated mode also discover late descendants and require scale-down
+// acknowledgement before declaring the volumes free.
+func (a *KubernetesDockerAdapter) waitForPodsGoneKeepingLog(ctx context.Context, d *appsv1.Deployment, initial []corev1.Pod, discover bool, timeout time.Duration) (string, string, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	code, seen := "", false
-	for {
-		p, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, name, metav1GetOptions())
-		if err != nil {
-			return code, seen
-		}
-		if s := p.Status.ContainerStatuses; len(s) > 0 && s[0].State.Terminated != nil {
-			code, seen = strconv.Itoa(int(s[0].State.Terminated.ExitCode)), true
-		}
-		if tail, ok := a.logTail(ctx, name); ok {
-			*log = mergeLogTail(*log, tail)
-		}
-		select {
-		case <-ctx.Done():
-			return code, seen
-		case <-time.After(500 * time.Millisecond):
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	known := map[k8stypes.UID]string{}
+	code, log, seen := "", "", false
+	remember := func(p corev1.Pod) {
+		known[p.UID] = p.Name
+		if s := targetContainerStatus(&p, target); s != nil && s.State.Terminated != nil {
+			code, seen = strconv.Itoa(int(s.State.Terminated.ExitCode)), true
 		}
 	}
-}
-
-// waitForPodsGone waits until the Deployment has no pods left, and returns
-// the exit code of their container if it saw one.
-func (a *KubernetesDockerAdapter) waitForPodsGone(ctx context.Context, deployment string, timeout time.Duration) (string, bool) {
-	code, _, seen := a.waitForPodsGoneKeepingLog(ctx, deployment, timeout)
-	return code, seen
-}
-
-// waitForPodsGoneKeepingLog is waitForPodsGone that also returns the last
-// part of the container's log, read while its pod lasted (logTail), so it
-// includes what the container printed while it stopped.
-func (a *KubernetesDockerAdapter) waitForPodsGoneKeepingLog(ctx context.Context, deployment string, timeout time.Duration) (string, string, bool) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	code, log, seen := "", "", false
-	for {
-		pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(deployment))
-		if err != nil || len(pods.Items) == 0 {
-			return code, log, seen
+	for _, p := range initial {
+		if p.UID == "" {
+			return code, log, seen, errdefs.Conflict(fmt.Errorf("stopped Pod %q has no UID", p.Name))
 		}
-		for _, p := range pods.Items {
-			if s := p.Status.ContainerStatuses; len(s) > 0 && s[0].State.Terminated != nil {
-				code, seen = strconv.Itoa(int(s[0].State.Terminated.ExitCode)), true
+		remember(p)
+	}
+	for {
+		if discover {
+			list, err := a.lifecyclePods(ctx, d)
+			if err != nil {
+				return code, log, seen, err
+			}
+			for _, p := range list.Items {
+				remember(p)
 			}
 		}
-		if tail, ok := a.logTail(ctx, pods.Items[0].Name); ok {
-			log = mergeLogTail(log, tail)
+		for uid, name := range known {
+			p, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) || err == nil && p.UID != uid {
+				delete(known, uid)
+				continue
+			}
+			if err != nil {
+				return code, log, seen, err
+			}
+			remember(*p)
+			if tail, ok := a.logTail(ctx, p, target); ok {
+				log = mergeLogTail(log, tail)
+			}
+		}
+		if len(known) == 0 {
+			if !discover {
+				return code, log, seen, nil
+			}
+			current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, d.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) || err == nil && current.UID != d.UID {
+				return code, log, seen, nil
+			}
+			if err != nil {
+				return code, log, seen, err
+			}
+			if replicasOf(current) != 0 {
+				return code, log, seen, errdefs.Conflict(fmt.Errorf("container %q is no longer scaled down", d.Name))
+			}
+			if current.Status.ObservedGeneration >= current.Generation && current.Status.Replicas == 0 {
+				return code, log, seen, nil
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return code, log, seen
+			return code, log, seen, fmt.Errorf("waiting for container %q stop: %w", d.Name, ctx.Err())
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
@@ -265,24 +293,28 @@ const restartStartTimeout = 30 * time.Second
 
 // waitUntilRunStarted waits until the container's run has begun, or failed
 // to, or timeout passes.
-func (a *KubernetesDockerAdapter) waitUntilRunStarted(ctx context.Context, deployment string, timeout time.Duration) {
+func (a *KubernetesDockerAdapter) waitUntilRunStarted(ctx context.Context, deployment string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
 		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, deployment, metav1GetOptions())
 		if err != nil {
-			return
+			return err
 		}
-		pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(deployment))
+		ctx, err = a.pinIsolationMutation(ctx, d, dockerName(*d))
 		if err != nil {
-			return
+			return err
+		}
+		pods, err := a.lifecyclePods(ctx, d)
+		if err != nil {
+			return err
 		}
 		if state := containerState(*d, pods.Items, time.Now()); !IsStarting(&state) {
-			return
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -305,9 +337,21 @@ func (a *KubernetesDockerAdapter) waitForStart(ctx context.Context, deployment s
 	ctx, cancel := context.WithTimeout(ctx, a.startWait)
 	defer cancel()
 	for {
-		pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(deployment))
+		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, deployment, metav1GetOptions())
 		if err != nil {
-			return nil
+			return err
+		}
+		ctx, err = a.pinIsolationMutation(ctx, d, dockerName(*d))
+		if err != nil {
+			return err
+		}
+		target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+		if target == "" {
+			return errdefs.Conflict(fmt.Errorf("container %q has no unambiguous application container", deployment))
+		}
+		pods, err := a.lifecyclePods(ctx, d)
+		if err != nil {
+			return err
 		}
 		var newest *corev1.Pod
 		for i, p := range pods.Items {
@@ -316,17 +360,17 @@ func (a *KubernetesDockerAdapter) waitForStart(ctx context.Context, deployment s
 			}
 		}
 		if newest != nil {
-			if unschedulable(newest) {
+			if unschedulable(newest) || newest.Status.Phase == corev1.PodSucceeded || newest.Status.Phase == corev1.PodFailed {
 				return nil
 			}
-			if s := newest.Status.ContainerStatuses; len(s) > 0 {
-				switch st := s[0].State; {
+			if s := targetContainerStatus(newest, target); s != nil {
+				switch st := s.State; {
 				case st.Running != nil, st.Terminated != nil:
 					return nil
 				case st.Waiting != nil:
 					image := ""
-					if c := newest.Spec.Containers; len(c) > 0 {
-						image = c[0].Image
+					if c := workloadContainer(d.Name, newest.Spec.Containers); c != nil {
+						image = c.Image
 					}
 					if err := pullFailure(st.Waiting, image); err != nil {
 						return err
@@ -383,7 +427,11 @@ func (a *KubernetesDockerAdapter) waitUntilPodCreated(ctx context.Context, deplo
 	for {
 		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, deployment, metav1GetOptions())
 		if err != nil {
-			return nil
+			return err
+		}
+		ctx, err = a.pinIsolationMutation(ctx, d, dockerName(*d))
+		if err != nil {
+			return err
 		}
 		// Once it has seen the start, the Deployment controller copies its
 		// ReplicaSet's failure to create the pod onto the Deployment. It
@@ -409,15 +457,15 @@ func (a *KubernetesDockerAdapter) waitUntilPodCreated(ctx context.Context, deplo
 // podEnded reports whether the pod's container has exited for good. The
 // kubelet reports the container terminated, which is the container's die,
 // before it reports the pod's phase.
-func podEnded(p corev1.Pod) bool {
+func podEnded(p corev1.Pod, target string) bool {
 	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 		return true
 	}
-	s := p.Status.ContainerStatuses
-	if len(s) == 0 || s[0].State.Terminated == nil {
+	s := targetContainerStatus(&p, target)
+	if s == nil || s.State.Terminated == nil {
 		return false
 	}
-	return p.Spec.RestartPolicy == corev1.RestartPolicyNever || p.Spec.RestartPolicy == corev1.RestartPolicyOnFailure && s[0].State.Terminated.ExitCode == 0
+	return p.Spec.RestartPolicy == corev1.RestartPolicyNever || p.Spec.RestartPolicy == corev1.RestartPolicyOnFailure && s.State.Terminated.ExitCode == 0
 }
 
 // annotate sets (or, for nil values, removes) annotations of the Deployment.

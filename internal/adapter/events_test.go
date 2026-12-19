@@ -637,7 +637,8 @@ func TestEventsLeaveARestartFinishedMeanwhile(t *testing.T) {
 	}
 	// The run the other d2k's restart started.
 	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace, Labels: d.Spec.Template.Labels}}
-	if err := client.Tracker().Add(running); err != nil {
+	bindLifecycleFixture(t, a, running, "web")
+	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, running, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -679,7 +680,8 @@ func TestEventsFinishARestartOnceItsStoppedPodIsGone(t *testing.T) {
 		Name: "db-abc", Namespace: testNamespace, Labels: d.Spec.Template.Labels,
 		DeletionTimestamp: &metav1.Time{Time: time.Now()}, Finalizers: []string{"test/hold"},
 	}}
-	if err := client.Tracker().Add(stopping); err != nil {
+	bindLifecycleFixture(t, a, stopping, "db")
+	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, stopping, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 

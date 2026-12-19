@@ -333,9 +333,17 @@ const (
 
 // logTail reads the last part of the pod's log, with timestamps, to keep
 // when its container stops.
-func (a *KubernetesDockerAdapter) logTail(ctx context.Context, pod string) (string, bool) {
+func (a *KubernetesDockerAdapter) logTail(ctx context.Context, pod *corev1.Pod, target string) (string, bool) {
+	if pod.UID == "" || target == "" {
+		return "", false
+	}
+	pods := a.client.CoreV1().Pods(a.namespace)
+	current, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil || current.UID != pod.UID {
+		return "", false
+	}
 	lines := int64(keptLogLines)
-	stream, err := a.client.CoreV1().Pods(a.namespace).GetLogs(pod, &corev1.PodLogOptions{Timestamps: true, TailLines: &lines}).Stream(ctx)
+	stream, err := pods.GetLogs(pod.Name, &corev1.PodLogOptions{Container: target, Timestamps: true, TailLines: &lines}).Stream(ctx)
 	if err != nil {
 		return "", false
 	}
@@ -343,6 +351,12 @@ func (a *KubernetesDockerAdapter) logTail(ctx context.Context, pod string) (stri
 	// Bound the read: a thousand very long lines is still only kept in part.
 	data, err := io.ReadAll(io.LimitReader(stream, 16*keptLogBytes))
 	if err != nil {
+		return "", false
+	}
+	// The log subresource is name-addressed; discard the result if the
+	// observed Pod changed while reading it.
+	current, err = pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil || current.UID != pod.UID {
 		return "", false
 	}
 	return capLog(string(data)), true

@@ -246,3 +246,34 @@ func TestStartPodRunsOnceForConcurrentStarts(t *testing.T) {
 		t.Errorf("%s has %d pods after two concurrent starts, want 1", id, n)
 	}
 }
+
+func TestStopWaitIgnoresSameNameSuccessor(t *testing.T) {
+	ctx := context.Background()
+	d := deployment("web", "original-deployment", managed())
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "web"}}
+	original := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-pod", Namespace: testNamespace, UID: "old-pod"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "sidecar", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 5}}},
+			{Name: "web", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 23}}},
+		}},
+	}
+	successor := original.DeepCopy()
+	successor.UID = "new-pod"
+	a, _ := newTestAdapter(t, d, successor)
+	code, log, seen, err := a.waitForPodsGoneKeepingLog(ctx, d, []corev1.Pod{original}, false, time.Second)
+	if err != nil || !seen || code != "23" || log != "" {
+		t.Fatalf("stop waited on or read successor: %q, %q, %v, %v", code, log, seen, err)
+	}
+}
+
+func TestStopWaitReportsListFailure(t *testing.T) {
+	d := deployment("web", "deployment-uid", managed())
+	a, client := newTestAdapter(t, d)
+	client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("list failed")
+	})
+	if _, _, _, err := a.waitForPodsGoneKeepingLog(context.Background(), d, nil, true, time.Second); err == nil {
+		t.Fatal("uncertain stop reported success")
+	}
+}
