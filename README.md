@@ -539,3 +539,7 @@ Copied files are committed through a Deployment resource-version update to a new
 ### Exec resource limits
 
 A daemon retains at most 1,024 exec IDs and permits at most 128 running exec streams. Unstarted and completed IDs expire after ten minutes and are pruned on API access. Exec request bodies are limited to 64 KiB and execution streams to 24 hours. Detached and hijacked operations survive client stdin half-close but not daemon cancellation. Kubernetes remote-command cancellation closes the stream; it is not a guarantee that a process inside a container has been killed.
+
+### Service ownership on upgrades
+
+New per-workload Kubernetes Services are bound to their Deployment UID. Docker API readback, cleanup and DNS reclamation no longer infer ownership from a reused name or labels alone. Older label-only Services require explicit operator reconciliation before reuse: stop d2k and the affected workload, verify the Service's origin and the intended Deployment UID, then bind it to that Deployment or remove and recreate the workload. Do not automatically adopt ambiguous Services or delete unrelated objects. The offline network-isolation migration also verifies and binds legacy Services for that mode. Flat networking is not a tenant isolation boundary.

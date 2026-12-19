@@ -373,7 +373,7 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		},
 		Spec: clusterSpec,
 	}
-	a.bindIsolationService(clusterSvc, created)
+	a.bindWorkloadService(clusterSvc, created)
 	_, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, clusterSvc, metav1.CreateOptions{})
 	if errors.IsAlreadyExists(svcErr) && !a.containerServiceMatches(ctx, clusterSvc.Name, created) {
 		svcErr = errdefs.Conflict(fmt.Errorf("the name %q is taken by Service %q, which is not this container's", dockerName, clusterSvc.Name))
@@ -393,7 +393,7 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 			svc.Spec.Selector[types.LabelManagedBy] = types.LabelManagedByValue
 			svc.Spec.Selector[isolationMemberLabel] = created.Labels[isolationMemberLabel]
 		}
-		a.bindIsolationService(svc, created)
+		a.bindWorkloadService(svc, created)
 		if _, svcErr = a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{}); svcErr != nil {
 			// Roll back the Deployment and ClusterIP service so we don't leave orphans.
 			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
@@ -457,7 +457,7 @@ func (a *KubernetesDockerAdapter) ListContainers(ctx context.Context, all bool) 
 		}
 
 		// The published Service, if any, gives the LoadBalancer IP.
-		if svc, ok := servicesByName[publishedServiceName(d.Name)]; ok && len(svc.Status.LoadBalancer.Ingress) > 0 {
+		if svc, ok := servicesByName[publishedServiceName(d.Name)]; ok && serviceBoundToDeployment(&svc, &d) && len(svc.Status.LoadBalancer.Ingress) > 0 {
 			summary.IPAddress = svc.Status.LoadBalancer.Ingress[0].IP
 			if summary.IPAddress == "" {
 				summary.IPAddress = svc.Status.LoadBalancer.Ingress[0].Hostname
@@ -917,7 +917,7 @@ func (a *KubernetesDockerAdapter) InspectContainer(ctx context.Context, name str
 
 	lbIP := ""
 	svc, svcErr := a.client.CoreV1().Services(a.namespace).Get(ctx, publishedServiceName(resolved), metav1GetOptions())
-	if svcErr == nil && len(svc.Status.LoadBalancer.Ingress) > 0 {
+	if svcErr == nil && serviceBoundToDeployment(svc, d) && len(svc.Status.LoadBalancer.Ingress) > 0 {
 		lbIP = svc.Status.LoadBalancer.Ingress[0].IP
 		if lbIP == "" {
 			lbIP = svc.Status.LoadBalancer.Ingress[0].Hostname
@@ -1133,9 +1133,9 @@ func serviceName(name string) string {
 // whose Deployment is named deployment, and nil otherwise: another
 // container's published Service, or another workload's Service, may have
 // its name.
-func (a *KubernetesDockerAdapter) ownService(ctx context.Context, name, deployment string) *corev1.Service {
+func (a *KubernetesDockerAdapter) ownService(ctx context.Context, name string, d *appsv1.Deployment) *corev1.Service {
 	svc, err := a.client.CoreV1().Services(a.namespace).Get(ctx, name, metav1GetOptions())
-	if err != nil || svc.Labels[types.LabelManagedBy] != types.LabelManagedByValue || svc.Labels[types.LabelWorkloadName] != deployment {
+	if err != nil || !serviceBoundToDeployment(svc, d) {
 		return nil
 	}
 	return svc

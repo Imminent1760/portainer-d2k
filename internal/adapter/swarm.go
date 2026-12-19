@@ -957,13 +957,13 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		},
 		Spec: clusterSvcSpec,
 	}
-	a.bindIsolationService(clusterSvc, created)
+	a.bindWorkloadService(clusterSvc, created)
 	if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, clusterSvc, metav1.CreateOptions{}); svcErr != nil {
 		if !errors.IsAlreadyExists(svcErr) {
 			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
 			return nil, fmt.Errorf("unable to create DNS service for %q: %w", name, svcErr)
 		}
-		if claimErr := a.claimDNSService(ctx, clusterSvc, name); claimErr != nil {
+		if claimErr := a.claimDNSService(ctx, clusterSvc, created); claimErr != nil {
 			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
 			return nil, claimErr
 		}
@@ -1002,7 +1002,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 					Ports:    lbPorts,
 				},
 			}
-			a.bindIsolationService(lbSvc, created)
+			a.bindWorkloadService(lbSvc, created)
 			if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, lbSvc, metav1.CreateOptions{}); svcErr != nil {
 				warnings = append(warnings, fmt.Sprintf("d2k: unable to create LoadBalancer service for %q: %s", name, svcErr))
 			}
@@ -1018,42 +1018,40 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	}, nil
 }
 
-// claimDNSService resolves a DNS Service name that already exists. The name is
-// kept if it already belongs to deployName, and reclaimed if its owning service
-// no longer exists. Any other owner is a conflict: sharing the Service would
-// route this service's DNS name to another service's pods.
-func (a *KubernetesDockerAdapter) claimDNSService(ctx context.Context, svc *corev1.Service, deployName string) error {
+// claimDNSService reuses an existing bound Service, or reclaims a proven
+// retired owner's Service by UID/RV. A legacy label-only name is ambiguous.
+func (a *KubernetesDockerAdapter) claimDNSService(ctx context.Context, svc *corev1.Service, d *appsv1.Deployment) error {
 	existing, err := a.client.CoreV1().Services(a.namespace).Get(ctx, svc.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("unable to get DNS service %q: %w", svc.Name, err)
 	}
-	if existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
-		return errdefs.Conflict(fmt.Errorf("DNS name %q is already used by a Kubernetes Service not managed by d2k", svc.Name))
-	}
-
-	owner := existing.Labels[types.LabelSwarmService]
-	if a.isolation != nil {
-		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, deployName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if owner != deployName || !serviceBoundToDeployment(existing, d) {
-			return errdefs.Conflict(fmt.Errorf("DNS Service %q is not bound to this workload identity", svc.Name))
-		}
+	if serviceBoundToDeployment(existing, d) {
 		return nil
 	}
-	if owner == deployName {
-		return nil
+	if a.isolation != nil || existing.UID == "" || existing.Labels[types.LabelManagedBy] != types.LabelManagedByValue ||
+		existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue || len(existing.OwnerReferences) != 1 || existing.DeletionTimestamp != nil {
+		return errdefs.Conflict(fmt.Errorf("DNS Service %q is not bound to this workload identity", svc.Name))
 	}
-	_, err = a.client.AppsV1().Deployments(a.namespace).Get(ctx, owner, metav1.GetOptions{})
-	if err == nil {
-		return errdefs.Conflict(fmt.Errorf("DNS name %q is already used by service %q", svc.Name, owner))
+	owner := existing.OwnerReferences[0]
+	if owner.APIVersion != "apps/v1" || owner.Kind != "Deployment" || owner.UID == "" ||
+		existing.Labels[types.LabelSwarmService] != owner.Name || existing.Spec.Selector["app"] != owner.Name {
+		return errdefs.Conflict(fmt.Errorf("DNS Service %q has ambiguous ownership", svc.Name))
 	}
-	if !errors.IsNotFound(err) {
-		return fmt.Errorf("unable to look up service %q: %w", owner, err)
+	old, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, owner.Name, metav1.GetOptions{})
+	if err == nil && old.UID == owner.UID {
+		return errdefs.Conflict(fmt.Errorf("DNS name %q is already used by service %q", svc.Name, owner.Name))
 	}
-
-	if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{}); err != nil {
+	if err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, d.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != d.UID || current.DeletionTimestamp != nil {
+		return errdefs.Conflict(fmt.Errorf("service %q changed identity", d.Name))
+	}
+	if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion}}); err != nil {
 		return fmt.Errorf("unable to delete stale DNS service %q: %w", svc.Name, err)
 	}
 	if _, err := a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
@@ -1199,10 +1197,12 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 			})
 			if err == nil {
 				for _, s := range svcs.Items {
-					if a.isolation != nil && !serviceBoundToDeployment(&s, &d) {
+					if !serviceBoundToDeployment(&s, &d) {
 						continue
 					}
-					_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID}})
+					if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+						return err
+					}
 				}
 			}
 			return a.reconcileIsolationLocked(ctx)
@@ -2168,7 +2168,7 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 			"Networks": a.swarmIsolationNetworkView(d),
 			// EndpointSpec.Ports: Portainer service detail reads this to render
 			// the "Published ports" panel. Populated from the LB Service if present.
-			"EndpointSpec": a.swarmServiceEndpointSpec(ctx, d.Name),
+			"EndpointSpec": a.swarmServiceEndpointSpec(ctx, d),
 		},
 		"ServiceStatus": map[string]any{
 			"RunningTasks":   runningTasks,
@@ -2179,7 +2179,7 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 			if d.Annotations[types.AnnotationEndpointMode] == "dnsrr" {
 				return a.swarmServiceEndpointDNSRR(ctx, d)
 			}
-			return a.swarmServiceEndpoint(ctx, d.Name)
+			return a.swarmServiceEndpoint(ctx, d)
 		}(),
 		"UpdateStatus": updateStatus, // nil on new services - CLI polls tasks instead
 	}
@@ -2189,10 +2189,10 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 // (named <service>-lb) and returns a Docker Endpoint map populated with the
 // external IP and published port mappings. Falls back to empty arrays when no
 // LB Service exists or the LB IP has not yet been assigned.
-func (a *KubernetesDockerAdapter) swarmServiceEndpoint(ctx context.Context, name string) map[string]any {
-	lbName := serviceName(name) + "-lb"
+func (a *KubernetesDockerAdapter) swarmServiceEndpoint(ctx context.Context, d appsv1.Deployment) map[string]any {
+	lbName := serviceName(d.Name) + "-lb"
 	svc, err := a.client.CoreV1().Services(a.namespace).Get(ctx, lbName, metav1.GetOptions{})
-	if err != nil {
+	if err != nil || !serviceBoundToDeployment(svc, &d) {
 		// No LB service — return empty endpoint.
 		return map[string]any{
 			"Spec":       map[string]any{},
@@ -2338,41 +2338,33 @@ func (a *KubernetesDockerAdapter) swarmServiceEndpointDNSRR(ctx context.Context,
 // swarmServiceEndpointSpec returns the EndpointSpec block for the Spec field
 // of a service inspect response. Portainer reads Spec.EndpointSpec.Ports to
 // render the "Published ports" panel in the service detail view.
-func (a *KubernetesDockerAdapter) swarmServiceEndpointSpec(ctx context.Context, name string) map[string]any {
-	// Check if this is a dnsrr service by looking up the deployment annotation.
-	deps, _ := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app=" + name,
-	})
-	if deps != nil {
-		for _, d := range deps.Items {
-			if d.Annotations[types.AnnotationEndpointMode] == "dnsrr" {
-				// Build ports from hostPort entries on the container spec.
-				var ports []any
-				if len(d.Spec.Template.Spec.Containers) > 0 {
-					for _, cp := range d.Spec.Template.Spec.Containers[0].Ports {
-						proto := "tcp"
-						if cp.Protocol == corev1.ProtocolUDP {
-							proto = "udp"
-						}
-						ports = append(ports, map[string]any{
-							"Protocol":      proto,
-							"TargetPort":    int(cp.ContainerPort),
-							"PublishedPort": int(cp.HostPort),
-							"PublishMode":   "host",
-						})
-					}
+func (a *KubernetesDockerAdapter) swarmServiceEndpointSpec(ctx context.Context, d appsv1.Deployment) map[string]any {
+	if d.Annotations[types.AnnotationEndpointMode] == "dnsrr" {
+		ports := []any{}
+		target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+		for _, c := range d.Spec.Template.Spec.Containers {
+			if c.Name != target {
+				continue
+			}
+			for _, cp := range c.Ports {
+				proto := "tcp"
+				if cp.Protocol == corev1.ProtocolUDP {
+					proto = "udp"
 				}
-				if ports == nil {
-					ports = []any{}
-				}
-				return map[string]any{"Mode": "dnsrr", "Ports": ports}
+				ports = append(ports, map[string]any{
+					"Protocol":      proto,
+					"TargetPort":    int(cp.ContainerPort),
+					"PublishedPort": int(cp.HostPort),
+					"PublishMode":   "host",
+				})
 			}
 		}
+		return map[string]any{"Mode": "dnsrr", "Ports": ports}
 	}
 
-	lbName := serviceName(name) + "-lb"
+	lbName := serviceName(d.Name) + "-lb"
 	svc, err := a.client.CoreV1().Services(a.namespace).Get(ctx, lbName, metav1.GetOptions{})
-	if err != nil {
+	if err != nil || !serviceBoundToDeployment(svc, &d) {
 		return map[string]any{"Mode": "vip", "Ports": []any{}}
 	}
 	var ports []any

@@ -131,13 +131,22 @@ func service(name string, labels map[string]string) *corev1.Service {
 	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: labels}}
 }
 
+func ownedSwarmServiceFixture(name, owner, ownerUID string) *corev1.Service {
+	s := service(name, swarmManaged(owner))
+	s.UID = k8stypes.UID(name + "-uid")
+	s.Spec.Selector = map[string]string{"app": owner, types.LabelManagedBy: types.LabelManagedByValue}
+	s.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: owner, UID: k8stypes.UID(ownerUID)}}
+	return s
+}
+
 func TestSwarmDeleteServiceRemovesOnlyItsServices(t *testing.T) {
 	a, client := newTestAdapter(t,
 		deployment("my-d2k", "dddddddd-0000-0000-0000-000000000000", swarmManaged("my-d2k")),
-		service("my-d2k", swarmManaged("my-d2k")),
-		service("my-d2k-lb", swarmManaged("my-d2k")),
+		ownedSwarmServiceFixture("my-d2k", "my-d2k", "dddddddd-0000-0000-0000-000000000000"),
+		ownedSwarmServiceFixture("my-d2k-lb", "my-d2k", "dddddddd-0000-0000-0000-000000000000"),
 		deployment("app-redis", "eeeeeeee-0000-0000-0000-000000000000", swarmManaged("app-redis")),
-		service("redis", swarmManaged("app-redis")),
+		ownedSwarmServiceFixture("redis", "app-redis", "eeeeeeee-0000-0000-0000-000000000000"),
+		ownedSwarmServiceFixture("stale", "app-redis", "other-uid"),
 		// d2k's own API Service, which the old name guess ("my-d2k" -> "d2k") deleted.
 		service("d2k", map[string]string{"app": "d2k"}),
 	)
@@ -156,8 +165,8 @@ func TestSwarmDeleteServiceRemovesOnlyItsServices(t *testing.T) {
 	for _, s := range list.Items {
 		remaining = append(remaining, s.Name)
 	}
-	if !slices.Equal(remaining, []string{"d2k"}) {
-		t.Fatalf("remaining Services = %v, want [d2k]", remaining)
+	if !slices.Equal(remaining, []string{"d2k", "stale"}) {
+		t.Fatalf("remaining Services = %v, want [d2k stale]", remaining)
 	}
 }
 
@@ -184,7 +193,7 @@ func TestSwarmCreateServiceDNSNameCollision(t *testing.T) {
 	})
 
 	t.Run("stale name from a deleted service is reclaimed", func(t *testing.T) {
-		a, client := newTestAdapter(t, service("redis", swarmManaged("gone-redis")))
+		a, client := newTestAdapter(t, ownedSwarmServiceFixture("redis", "gone-redis", "retired-uid"))
 
 		if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(otherRedis)); err != nil {
 			t.Fatalf("SwarmCreateService() error: %v", err)
@@ -192,6 +201,13 @@ func TestSwarmCreateServiceDNSNameCollision(t *testing.T) {
 		svc, _ := client.CoreV1().Services(testNamespace).Get(context.Background(), "redis", metav1.GetOptions{})
 		if owner := svc.Labels[types.LabelSwarmService]; owner != "other-redis" {
 			t.Fatalf("redis Service owner = %q, want other-redis", owner)
+		}
+	})
+
+	t.Run("legacy label-only stale name cannot be reclaimed", func(t *testing.T) {
+		a, _ := newTestAdapter(t, service("redis", swarmManaged("gone-redis")))
+		if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(otherRedis)); !errdefs.IsConflict(err) {
+			t.Fatalf("ambiguous legacy Service reclaimed: %v", err)
 		}
 	})
 

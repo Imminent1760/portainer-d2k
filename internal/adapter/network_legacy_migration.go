@@ -357,7 +357,7 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context, ownLe
 				}
 			}
 			bound := service.DeepCopy()
-			a.bindIsolationService(bound, next)
+			a.bindWorkloadService(bound, next)
 			if !reflect.DeepEqual(bound, &service) {
 				snapshot.Services = append(snapshot.Services, bound)
 				snapshot.Plan.Services = append(snapshot.Plan.Services, service.Name)
