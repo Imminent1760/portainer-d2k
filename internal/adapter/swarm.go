@@ -1078,24 +1078,17 @@ func (a *KubernetesDockerAdapter) SwarmListServices(ctx context.Context) ([]map[
 
 // SwarmInspectService returns a single Deployment as a Swarm service.
 func (a *KubernetesDockerAdapter) SwarmInspectService(ctx context.Context, id string) (map[string]any, error) {
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
-	})
+	d, err := a.resolveSwarmService(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("unable to list deployments: %w", err)
+		return nil, err
 	}
-	for _, d := range deps.Items {
-		if matchesServiceID(d, id) {
-			return a.deploymentToSwarmService(ctx, d), nil
-		}
-	}
-	return nil, errdefs.NotFound(fmt.Errorf("service %q not found", id))
+	return a.deploymentToSwarmService(ctx, *d), nil
 }
 
 // SwarmUpdateService handles scale / image / env updates via a full service spec replace.
 // Docker CLI sends the full ServiceSpec on every update (same as kubectl apply).
-// The version query param is advisory only - we don't enforce it but we don't reject it.
-func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader) error {
+// When provided, the Docker version index must still identify the observed spec.
+func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader, version ...uint64) error {
 	defer a.lockIsolation()()
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
@@ -1105,23 +1098,9 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		return errdefs.InvalidParameter(fmt.Errorf("invalid service update spec: %w", err))
 	}
 
-	// Resolve the Deployment by swarm service ID or name.
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
-	})
+	target, err := a.resolveSwarmService(ctx, id)
 	if err != nil {
-		return fmt.Errorf("unable to list deployments: %w", err)
-	}
-
-	var target *appsv1.Deployment
-	for i, d := range deps.Items {
-		if matchesServiceID(d, id) {
-			target = &deps.Items[i]
-			break
-		}
-	}
-	if target == nil {
-		return errdefs.NotFound(fmt.Errorf("service %q not found", id))
+		return err
 	}
 
 	if err := validateSwarmServiceSpec(spec); err != nil {
@@ -1132,8 +1111,11 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 	}
 	originalUID := target.UID
 	for attempt := 0; attempt < 5; attempt++ {
-		if target.UID != originalUID || target.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		if target.UID != originalUID || target.DeletionTimestamp != nil || target.Labels[types.LabelManagedBy] != types.LabelManagedByValue || target.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 			return errdefs.Conflict(fmt.Errorf("service %q changed identity during update", id))
+		}
+		if len(version) != 0 && version[0] != uint64(max(target.Generation, 1)) {
+			return errdefs.Conflict(fmt.Errorf("service %q version is stale", id))
 		}
 		if err := applySwarmServiceUpdate(target, spec); err != nil {
 			return err
@@ -1171,73 +1153,49 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 // SwarmDeleteService removes the Deployment and any associated k8s Service.
 func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id string) error {
 	defer a.lockIsolation()()
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
-	})
+	d, err := a.resolveSwarmService(ctx, id)
 	if err != nil {
-		return fmt.Errorf("unable to list deployments: %w", err)
+		return err
 	}
-	for _, d := range deps.Items {
-		if matchesServiceID(d, id) {
-			if err := a.revokeIsolationMembership(ctx, d, nil); err != nil {
+	if err := a.revokeIsolationMembership(ctx, *d, nil); err != nil {
+		return err
+	}
+	// Delete only the observed service revision while leadership is current.
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
+	}
+	if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
+		return err
+	}
+	// Delete the DNS and LB Services, which carry this service's label.
+	// Their names cannot be derived from the Deployment name reliably.
+	svcs, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue + "," +
+			types.LabelSwarmService + "=" + d.Name,
+	})
+	if err == nil {
+		for _, s := range svcs.Items {
+			if !serviceBoundToDeployment(&s, d) {
+				continue
+			}
+			if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
 				return err
 			}
-			// Delete only the observed service revision while leadership is current.
-			if err := a.checkIsolationLease(ctx); err != nil {
-				return err
-			}
-			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
-				return err
-			}
-			// Delete the DNS and LB Services, which carry this service's label.
-			// Their names cannot be derived from the Deployment name reliably.
-			svcs, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{
-				LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue + "," +
-					types.LabelSwarmService + "=" + d.Name,
-			})
-			if err == nil {
-				for _, s := range svcs.Items {
-					if !serviceBoundToDeployment(&s, &d) {
-						continue
-					}
-					if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
-						return err
-					}
-				}
-			}
-			return a.reconcileIsolationLocked(ctx)
 		}
 	}
-	return errdefs.NotFound(fmt.Errorf("service %q not found", id))
+	return a.reconcileIsolationLocked(ctx)
 }
 
 // SwarmServiceLogs fans out to all Pods for a service and multiplexes their log
 // streams into a single response. Query params mirror docker service logs:
 // follow, timestamps, tail.
 func (a *KubernetesDockerAdapter) SwarmServiceLogs(ctx context.Context, w io.Writer, id string, query url.Values) error {
-	// Resolve service ID ??? deployment name.
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
-	})
+	d, err := a.resolveSwarmService(ctx, id)
 	if err != nil {
-		return fmt.Errorf("unable to list deployments: %w", err)
+		return err
 	}
-
-	var deploymentName string
-	var svcID string
-	for _, d := range deps.Items {
-		if matchesServiceID(d, id) {
-			deploymentName = d.Name
-			svcID = d.Annotations[types.AnnotationSwarmServiceID]
-			if svcID == "" {
-				svcID = swarmID(string(d.UID))
-			}
-			break
-		}
-	}
-	if deploymentName == "" {
-		return errdefs.NotFound(fmt.Errorf("service %q not found", id))
-	}
+	deploymentName := d.Name
+	svcID := serviceSwarmID(*d)
 
 	follow := query.Get("follow") == "1" || query.Get("follow") == "true"
 	timestamps := query.Get("timestamps") == "1" || query.Get("timestamps") == "true"
@@ -1252,12 +1210,7 @@ func (a *KubernetesDockerAdapter) SwarmServiceLogs(ctx context.Context, w io.Wri
 	}
 
 	// Find all Pods for this service.
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("%s=%s,%s=%s",
-			types.LabelSwarmService, deploymentName,
-			types.LabelSwarmManagedBy, types.LabelSwarmManagedByValue,
-		),
-	})
+	pods, err := a.lifecyclePods(ctx, d)
 	if err != nil {
 		return fmt.Errorf("unable to list pods for service %q: %w", id, err)
 	}
@@ -1273,6 +1226,9 @@ func (a *KubernetesDockerAdapter) SwarmServiceLogs(ctx context.Context, w io.Wri
 	nodeSwarmIDs, _ := a.nodeNameToSwarmID(ctx)
 
 	for i, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
 		podName := pod.Name
 		podUID := string(pod.UID)
 		slot := i + 1
@@ -1280,7 +1236,16 @@ func (a *KubernetesDockerAdapter) SwarmServiceLogs(ctx context.Context, w io.Wri
 		wg.Add(1)
 		go func(name, uid, nodeID string, slotNum int) {
 			defer wg.Done()
+			if err := a.verifyReadPod(ctx, d, &pod); err != nil {
+				log.Warn().Err(err).Msg("service log pod identity changed")
+				return
+			}
+			target := workloadContainerName(d.Name, pod.Spec.Containers)
+			if target == "" {
+				return
+			}
 			logOpts := &corev1.PodLogOptions{
+				Container:  target,
 				Follow:     follow,
 				Timestamps: timestamps,
 				TailLines:  tailLines,
@@ -1510,7 +1475,7 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 			for _, slot := range slots {
 				for _, record := range lifecycle.Slots[slotKey(slot)].TaskHistory {
 					if len(result) >= maxSwarmTasks {
-						return nil, errdefs.Conflict(fmt.Errorf("Swarm task history exceeds supported task capacity"))
+						return nil, errdefs.Conflict(fmt.Errorf("swarm task history exceeds supported task capacity"))
 					}
 					if nodeID := nodeSwarmIDs[record.NodeName]; nodeID != "" {
 						record.NodeID = nodeID
@@ -2574,17 +2539,42 @@ func kubeConfigMapToSwarm(c corev1.ConfigMap) map[string]any {
 }
 
 // swarmLabels merges caller-supplied labels with the d2k managed-by label.
-// matchesServiceID returns true if id matches a deployment's swarm service ID,
-// name, or is a prefix of either. The Docker CLI truncates IDs to 12 chars in
-// tabular output; users copy that prefix and pass it to inspect/update/delete.
-func matchesServiceID(d appsv1.Deployment, id string) bool {
-	annotationID := d.Annotations[types.AnnotationSwarmServiceID]
-	uidID := swarmID(string(d.UID))
-	return annotationID == id ||
-		d.Name == id ||
-		uidID == id ||
-		(len(id) >= 4 && strings.HasPrefix(annotationID, id)) ||
-		(len(id) >= 4 && strings.HasPrefix(uidID, id))
+// resolveSwarmService gives exact names and IDs precedence over unique ID
+// prefixes. Ambiguous or invalid identities must never select a workload.
+func (a *KubernetesDockerAdapter) resolveSwarmService(ctx context.Context, id string) (*appsv1.Deployment, error) {
+	if id == "" {
+		return nil, errdefs.InvalidParameter(fmt.Errorf("service reference is empty"))
+	}
+	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to list deployments: %w", err)
+	}
+	var exact, prefix []*appsv1.Deployment
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		if d.UID == "" || d.DeletionTimestamp != nil || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+			continue
+		}
+		serviceID, uidID := serviceSwarmID(*d), swarmID(string(d.UID))
+		if id == d.Name || id == serviceID || id == uidID {
+			exact = append(exact, d)
+		} else if len(id) >= 4 && (strings.HasPrefix(serviceID, id) || strings.HasPrefix(uidID, id)) {
+			prefix = append(prefix, d)
+		}
+	}
+	if len(exact) == 0 {
+		exact = prefix
+	}
+	switch len(exact) {
+	case 0:
+		return nil, errdefs.NotFound(fmt.Errorf("service %q not found", id))
+	case 1:
+		return exact[0], nil
+	default:
+		return nil, errdefs.Conflict(fmt.Errorf("service reference %q is ambiguous", id))
+	}
 }
 
 func swarmLabels(extra map[string]string) map[string]string {

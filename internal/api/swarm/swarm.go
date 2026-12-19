@@ -35,13 +35,16 @@ package swarm
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/portainer/d2k/internal/adapter"
 	"github.com/portainer/d2k/internal/apispec"
+	"github.com/portainer/d2k/internal/errdefs"
 	"github.com/portainer/d2k/pkg/httputils"
 )
 
@@ -268,7 +271,16 @@ func (h *Handler) inspectService(w http.ResponseWriter, r *http.Request, id stri
 }
 
 func (h *Handler) updateService(w http.ResponseWriter, r *http.Request, id string) {
-	if err := h.adapter.SwarmUpdateService(r.Context(), id, r.Body); err != nil {
+	var versions []uint64
+	if raw := r.URL.Query().Get("version"); raw != "" {
+		version, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || version == 0 {
+			httputils.WriteErrorFrom(w, errdefs.InvalidParameter(fmt.Errorf("invalid service version")))
+			return
+		}
+		versions = append(versions, version)
+	}
+	if err := h.adapter.SwarmUpdateService(r.Context(), id, r.Body, versions...); err != nil {
 		httputils.WriteErrorFrom(w, err)
 		return
 	}
@@ -277,11 +289,8 @@ func (h *Handler) updateService(w http.ResponseWriter, r *http.Request, id strin
 }
 
 func (h *Handler) rollbackService(w http.ResponseWriter, r *http.Request, id string) {
-	// Rollback in Kubernetes means reverting to the previous ReplicaSet.
-	// We implement this as a no-op that returns success - the service stays
-	// running. A proper implementation would use kubectl rollout undo semantics.
-	// For now this prevents the CLI from erroring on docker service rollback.
-	w.WriteHeader(http.StatusOK)
+	// A ReplicaSet revision alone cannot restore the complete service state.
+	httputils.WriteErrorFrom(w, errdefs.NotImplemented(fmt.Errorf("service rollback is not implemented")))
 }
 
 func (h *Handler) deleteService(w http.ResponseWriter, r *http.Request, id string) {
