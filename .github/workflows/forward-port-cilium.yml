@@ -13,6 +13,16 @@ jobs:
   cilium-isolation:
     runs-on: ubuntu-latest
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: ipv4
+            config: .github/ci/kind-cilium.yaml
+            ipv6: false
+          - family: dual
+            config: .github/ci/kind-cilium-dual.yaml
+            ipv6: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
@@ -22,12 +32,12 @@ jobs:
         with:
           version: v0.31.0
           node_image: kindest/node:v1.35.0
-          config: .github/ci/kind-cilium.yaml
+          config: ${{ matrix.config }}
           cluster_name: d2k-cilium
           wait: 0s
       - name: Install pinned Cilium release
         run: |
-          helm install cilium oci://quay.io/cilium/charts/cilium --version 1.20.5 --namespace kube-system --set ipam.mode=kubernetes --set kubeProxyReplacement=false --wait --timeout 8m
+          helm install cilium oci://quay.io/cilium/charts/cilium --version 1.20.5 --namespace kube-system --set ipam.mode=kubernetes --set ipv4.enabled=true --set ipv6.enabled=${{ matrix.ipv6 }} --set kubeProxyReplacement=false --wait --timeout 8m
           kubectl wait nodes --all --for=condition=Ready --timeout=300s
           kubectl -n kube-system rollout status daemonset/cilium --timeout=300s
           kubectl -n kube-system rollout status deployment/coredns --timeout=300s
@@ -50,12 +60,14 @@ jobs:
           D2K_DISPOSABLE_KIND: "1"
         run: bash .github/ci/test-forward-port-rbac.sh
       - name: Real ServiceAccount migration and recovery
+        if: matrix.family == 'ipv4'
         env:
           D2K_LIVE_MIGRATION: "1"
         run: |
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveMigrationWithServiceAccountAndInterruption$' -v -count=1 -timeout 7m
       - name: Positive and negative live connectivity tests
+        if: matrix.family == 'ipv4'
         env:
           D2K_LIVE_CILIUM: "1"
         run: |
@@ -71,6 +83,7 @@ jobs:
         env:
           CLUSTER: d2k-cilium
           D2K_DISPOSABLE_KIND: "1"
+          D2K_E2E_IP_FAMILY: ${{ matrix.family }}
         run: bash test/e2e/isolation-candidate.sh
       - name: Diagnostics
         if: failure()

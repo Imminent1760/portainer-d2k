@@ -9,6 +9,17 @@ umask 077
 . "$(dirname "$0")/upgrade-lib.sh"
 trap 'status=$?; cleanup || true; exit "$status"' EXIT
 NS=e2e-isolation-candidate
+family=${D2K_E2E_IP_FAMILY:-ipv4}
+pod_cidrs=10.244.0.0/16
+service_cidrs=10.96.0.0/12
+case "$family" in
+  ipv4) ;;
+  dual)
+    pod_cidrs="$pod_cidrs,fd00:10:244::/56"
+    service_cidrs="$service_cidrs,fd00:10:96::/112"
+    ;;
+  *) echo "Unsupported test IP family: $family" >&2; exit 1 ;;
+esac
 namespaces+=("$NS")
 mkdir "$WORKDIR/candidate"
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -tags livek8s -o "$WORKDIR/candidate/d2k-test" ./cmd)
@@ -30,7 +41,10 @@ render "$ROOT/deploy/kubernetes.yaml" "$NS" isolation-candidate false |
             - name: D2K_SERVICE_CIDRS\
               value: "10.96.0.0/12"\
             - name: D2K_LIVE_ISOLATION_DAEMON\
-              value: "1"' | k apply -f -
+              value: "1"' |
+  sed -e "s|value: \"10.244.0.0/16\"|value: \"$pod_cidrs\"|" \
+      -e "s|value: \"10.96.0.0/12\"|value: \"$service_cidrs\"|" |
+  k apply -f -
 k -n "$NS" rollout status deployment/d2k --timeout=240s
 certs=$(client_cert "$NS")
 connect "$NS" 2376 26784 "$certs"
@@ -47,26 +61,58 @@ k -n "$NS" patch deployment probe-b --type=merge -p "$(jq -n --arg node "${nodes
 dk start target-a probe-b
 k -n "$NS" rollout status deployment/target-a --timeout=180s
 k -n "$NS" rollout status deployment/probe-b --timeout=180s
-target_ip=$(k -n "$NS" get pods -l app=target-a -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .status.podIP] | if length == 1 then .[0] else empty end')
+target=$(k -n "$NS" get pods -l app=target-a -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name] | if length == 1 then .[0] else empty end')
 probe=$(k -n "$NS" get pods -l app=probe-b -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name] | if length == 1 then .[0] else empty end')
 probe_uid=$(k -n "$NS" get pod "$probe" -o jsonpath='{.metadata.uid}')
+target_uid=$(k -n "$NS" get pod "$target" -o jsonpath='{.metadata.uid}')
+pod_ips() {
+  k -n "$NS" get pod "$1" -o json | jq -ce '[.status.podIPs[].ip]'
+}
+verify_families() {
+  jq -e --arg family "$family" '
+    if $family == "dual" then
+      length == 2 and any(.[]; contains(":")) and any(.[]; contains(":") | not)
+    else
+      length == 1 and all(.[]; contains(":") | not)
+    end
+  ' <<<"$1" >/dev/null
+}
+target_ips_json=$(pod_ips "$target")
+probe_ips_json=$(pod_ips "$probe")
+verify_families "$target_ips_json"
+verify_families "$probe_ips_json"
+mapfile -t target_ips < <(jq -r '.[]' <<<"$target_ips_json")
 [[ "$(k -n "$NS" get pod "$probe" -o jsonpath='{.spec.nodeName}')" == "${nodes[1]}" ]]
 [[ "$(k -n "$NS" get pod -l app=target-a -o json | jq -er '.items[0].spec.nodeName')" == "${nodes[0]}" ]]
-expect_flow() {
-  local wanted=$1 count=0 deadline=$((SECONDS + 90)) result
+expect_address() {
+  local wanted=$1 address=$2 count=0 deadline=$((SECONDS + 90)) result=unknown url
+  if [[ "$address" == *:* ]]; then
+    url="http://[$address]:8080/"
+  else
+    url="http://$address:8080/"
+  fi
   while (( SECONDS < deadline )); do
     # An exec failure is a test failure, not evidence of network denial.
-    result=$(k -n "$NS" exec "$probe" -- sh -c 'if wget -q -T 2 -O - "http://$1:8080/" | grep -q d2k-ok; then echo reachable; else echo blocked; fi' probe "$target_ip")
+    result=$(k -n "$NS" exec "$probe" -- sh -c 'if wget -q -T 2 -O - "$1" | grep -q d2k-ok; then echo reachable; else echo blocked; fi' probe "$url")
     if [[ "$result" == "$wanted" ]]; then
       count=$((count+1))
-      if (( count == 3 )); then return 0; fi
+      if (( count == 3 )); then
+        echo "PASS $probe -> $address expected=$wanted"
+        return 0
+      fi
     else
       count=0
     fi
     sleep 1
   done
-  echo "FAIL expected $wanted, got $result" >&2
+  echo "FAIL $probe -> $address expected $wanted, got $result" >&2
   return 1
+}
+expect_flow() {
+  local address
+  for address in "${target_ips[@]}"; do
+    expect_address "$1" "$address"
+  done
 }
 dk network connect isolated-a probe-b
 expect_flow reachable
@@ -85,7 +131,10 @@ expect_flow reachable
 dk network disconnect isolated-a probe-b
 expect_flow blocked
 [[ "$(k -n "$NS" get pod "$probe" -o jsonpath='{.metadata.uid}')" == "$probe_uid" ]]
-echo "PASS candidate restart preserved the workload and enforced network state"
+[[ "$(k -n "$NS" get pod "$target" -o jsonpath='{.metadata.uid}')" == "$target_uid" ]]
+[[ "$(pod_ips "$probe")" == "$probe_ips_json" ]]
+[[ "$(pod_ips "$target")" == "$target_ips_json" ]]
+echo "PASS candidate restart preserved the workloads and enforced $family network state"
 
 # Change the Lease as the disposable cluster administrator. The old daemon
 # must withdraw its listener and must not delete the successor Lease.
