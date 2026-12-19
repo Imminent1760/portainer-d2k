@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for workflow in forward-port-validation.yml forward-port-kind.yml forward-port-cilium.yml tls-bootstrap-kind.yml; do
+          for workflow in forward-port-validation.yml forward-port-kind.yml forward-port-cilium.yml tls-bootstrap-kind.yml forward-port-compatibility.yml; do
             runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
               -f head_sha="$GITHUB_SHA" -f branch=develop -f per_page=100)
             jq -e --arg sha "$GITHUB_SHA" '

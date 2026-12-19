@@ -1,0 +1,90 @@
+name: Forward-port Docker client compatibility
+on:
+  push:
+    branches:
+      - integration/1.3.1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: compatibility (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        suite: [cli, compose, corpus-a, corpus-b, portainer, upgrade]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc
+        with:
+          version: v0.31.0
+          node_image: kindest/node:v1.35.0
+          cluster_name: d2k
+          config: .github/ci/kind-compatibility.yaml
+          wait: 180s
+      - name: Build the exact candidate and record client versions
+        id: setup
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker version
+          docker compose version
+          kubectl version
+          bash test/e2e/setup.sh
+      - name: Docker Engine integration
+        if: matrix.suite == 'cli'
+        run: bash test/e2e/run.sh
+      - name: Docker CLI command coverage
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
+        run: bash test/e2e/cli-commands.sh
+      - name: Daemon restart recovery
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
+        run: bash test/e2e/resilience.sh
+      - name: Pod Security compatibility
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
+        run: bash test/e2e/pod-security.sh
+      - name: Docker Compose command coverage
+        if: matrix.suite == 'compose'
+        run: bash test/e2e/compose_commands.sh
+      - name: Compose Specification fixtures
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'compose' }}
+        run: python3 test/e2e/compose_spec.py
+      - name: Real application corpus (part one)
+        if: matrix.suite == 'corpus-a'
+        run: python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
+      - name: Real application corpus (part two)
+        if: matrix.suite == 'corpus-b'
+        run: python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
+      - name: Actual Portainer API integration
+        if: matrix.suite == 'portainer'
+        run: |
+          set -euo pipefail
+          docker pull portainer/portainer-ce:lts
+          docker image inspect portainer/portainer-ce:lts --format '{{json .RepoDigests}}'
+          kind load docker-image portainer/portainer-ce:lts --name d2k
+          bash test/e2e/portainer.sh
+      - name: Installation lifecycle
+        if: matrix.suite == 'upgrade'
+        run: bash test/e2e/install-lifecycle.sh
+      - name: Upgrade from the pinned upstream integration base
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'upgrade' }}
+        env:
+          FROM: 61ae9621b3cebcd76fc4e49d1be07fca722a6e02
+        run: bash test/e2e/upgrade.sh
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get deploy,svc,pvc -A || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -n 100 || true

@@ -110,3 +110,7 @@ system df) must answer 501; Portainer hides them for d2k.
 
 `run.sh` exits non-zero on any `FAIL` or `XPASS`. It deletes every object d2k
 created (`d2k.portainer.io/managed-by=d2k`) before and after the run.
+
+## Exact-commit acceptance
+
+`forward-port-compatibility.yml` runs these suites in disposable Kind clusters: Docker Engine and CLI commands, restart recovery, Pod Security, Compose commands/specification, all thirteen application fixtures, Portainer API integration, install lifecycle and upgrade from the pinned upstream integration base. Its result is required by the release workflow for the exact release SHA. Known gaps remain explicit in the scripts and are not evidence of support. This gate does not cover all historical release versions, other storage classes, or enforced workload network isolation; see the separate Cilium gate.
