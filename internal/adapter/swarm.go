@@ -19,12 +19,14 @@ package adapter
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"slices"
@@ -486,7 +488,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		if err != nil && !errors.IsNotFound(err) {
 			return nil, fmt.Errorf("unable to get secret %q: %w", s.SecretName, err)
 		}
-		if err != nil || existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		if err != nil || !swarmUserObject(existing.ObjectMeta) || swarmObjectName(existing.ObjectMeta) != s.SecretName || (s.SecretID != "" && s.SecretID != swarmID(string(existing.UID))) {
 			return nil, errdefs.InvalidParameter(fmt.Errorf("secret not found: %s", s.SecretName))
 		}
 		targetName := s.File.Name
@@ -519,7 +521,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		if err != nil && !errors.IsNotFound(err) {
 			return nil, fmt.Errorf("unable to get config %q: %w", c.ConfigName, err)
 		}
-		if err != nil || existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue || existing.Name == types.ConfigMapSwarmIdentity {
+		if err != nil || !swarmUserObject(existing.ObjectMeta) || swarmObjectName(existing.ObjectMeta) != c.ConfigName || (c.ConfigID != "" && c.ConfigID != swarmID(string(existing.UID))) {
 			return nil, errdefs.InvalidParameter(fmt.Errorf("config not found: %s", c.ConfigName))
 		}
 		targetName := c.File.Name
@@ -1592,8 +1594,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateSecret(ctx context.Context, body io
 	// hyphens and dots only. Swarm allows underscores (e.g. "example-app_postgres_pw")
 	// so sanitise before creating the resource.
 	k8sName := sanitiseResourceName(req.Name)
-	if k8sName == "" {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("secret Name %q is invalid after sanitisation", req.Name))
+	if k8sName == "" || reservedSwarmObjectName(k8sName) {
+		return nil, errdefs.InvalidParameter(fmt.Errorf("secret Name %q is invalid or reserved", req.Name))
 	}
 
 	secret := &corev1.Secret{
@@ -1602,7 +1604,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateSecret(ctx context.Context, body io
 			Namespace: a.namespace,
 			Labels:    swarmLabels(req.Labels),
 		},
-		Data: map[string][]byte{k8sName: decodedData},
+		Immutable: ptr(true),
+		Data:      map[string][]byte{k8sName: decodedData},
 	}
 
 	// Store the original Swarm name as an annotation so list/inspect can
@@ -1619,8 +1622,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateSecret(ctx context.Context, body io
 			// A direct `docker secret create` should return an error as Swarm does.
 			if _, isStackSecret := req.Labels["com.docker.stack.namespace"]; isStackSecret {
 				existing, getErr := a.client.CoreV1().Secrets(a.namespace).Get(ctx, k8sName, metav1.GetOptions{})
-				if getErr != nil {
-					return nil, errdefs.Conflict(fmt.Errorf("secret %q already exists", k8sName))
+				if getErr != nil || !swarmUserObject(existing.ObjectMeta) || swarmObjectName(existing.ObjectMeta) != req.Name ||
+					existing.Labels["com.docker.stack.namespace"] != req.Labels["com.docker.stack.namespace"] || !(maps.EqualFunc(existing.Data, secret.Data, bytes.Equal)) {
+					return nil, errdefs.Conflict(fmt.Errorf("secret %q already exists with different identity or content", k8sName))
 				}
 				return map[string]any{"ID": swarmID(string(existing.UID))}, nil
 			}
@@ -1642,6 +1646,9 @@ func (a *KubernetesDockerAdapter) SwarmListSecrets(ctx context.Context, args fil
 
 	result := make([]map[string]any, 0, len(secrets.Items))
 	for _, s := range secrets.Items {
+		if !swarmUserObject(s.ObjectMeta) {
+			continue
+		}
 		if !matchesSwarmListFilters(args, swarmID(string(s.UID)), swarmObjectName(s.ObjectMeta), s.Labels) {
 			continue
 		}
@@ -1659,9 +1666,10 @@ func (a *KubernetesDockerAdapter) SwarmInspectSecret(ctx context.Context, id str
 		return nil, fmt.Errorf("unable to list secrets: %w", err)
 	}
 	for _, s := range secrets.Items {
-		if swarmID(string(s.UID)) == id || s.Name == id ||
-			s.Annotations["d2k.portainer.io/swarm-name"] == id ||
-			sanitiseResourceName(id) == s.Name {
+		if !swarmUserObject(s.ObjectMeta) {
+			continue
+		}
+		if swarmID(string(s.UID)) == id || s.Name == id || swarmObjectName(s.ObjectMeta) == id {
 			return kubeSecretToSwarm(s), nil
 		}
 	}
@@ -1677,10 +1685,11 @@ func (a *KubernetesDockerAdapter) SwarmDeleteSecret(ctx context.Context, id stri
 		return fmt.Errorf("unable to list secrets: %w", err)
 	}
 	for _, s := range secrets.Items {
-		if swarmID(string(s.UID)) == id || s.Name == id ||
-			s.Annotations["d2k.portainer.io/swarm-name"] == id ||
-			sanitiseResourceName(id) == s.Name {
-			return a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{})
+		if !swarmUserObject(s.ObjectMeta) {
+			continue
+		}
+		if swarmID(string(s.UID)) == id || s.Name == id || swarmObjectName(s.ObjectMeta) == id {
+			return a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}})
 		}
 	}
 	return errdefs.NotFound(fmt.Errorf("secret %q not found", id))
@@ -1700,8 +1709,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io
 	// Kubernetes ConfigMap names must be RFC 1123 subdomains. Sanitise for the
 	// same reason as secrets — Swarm allows underscores, Kubernetes does not.
 	k8sName := sanitiseResourceName(req.Name)
-	if k8sName == "" {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("config Name %q is invalid after sanitisation", req.Name))
+	if k8sName == "" || reservedSwarmObjectName(k8sName) {
+		return nil, errdefs.InvalidParameter(fmt.Errorf("config Name %q is invalid or reserved", req.Name))
 	}
 
 	cm := &corev1.ConfigMap{
@@ -1710,7 +1719,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io
 			Namespace: a.namespace,
 			Labels:    swarmLabels(req.Labels),
 		},
-		Data: map[string]string{k8sName: req.Data},
+		Immutable: ptr(true),
+		Data:      map[string]string{k8sName: req.Data},
 	}
 
 	cm.Annotations = map[string]string{
@@ -1722,8 +1732,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io
 		if errors.IsAlreadyExists(err) {
 			if _, isStackConfig := req.Labels["com.docker.stack.namespace"]; isStackConfig {
 				existing, getErr := a.client.CoreV1().ConfigMaps(a.namespace).Get(ctx, k8sName, metav1.GetOptions{})
-				if getErr != nil {
-					return nil, errdefs.Conflict(fmt.Errorf("config %q already exists", k8sName))
+				if getErr != nil || !swarmUserObject(existing.ObjectMeta) || swarmObjectName(existing.ObjectMeta) != req.Name ||
+					existing.Labels["com.docker.stack.namespace"] != req.Labels["com.docker.stack.namespace"] || !(maps.Equal(existing.Data, cm.Data) && len(existing.BinaryData) == 0) {
+					return nil, errdefs.Conflict(fmt.Errorf("config %q already exists with different identity or content", k8sName))
 				}
 				return map[string]any{"ID": swarmID(string(existing.UID))}, nil
 			}
@@ -1745,8 +1756,7 @@ func (a *KubernetesDockerAdapter) SwarmListConfigs(ctx context.Context, args fil
 
 	result := make([]map[string]any, 0, len(cms.Items))
 	for _, c := range cms.Items {
-		// Exclude internal d2k system ConfigMaps from the Swarm config list.
-		if c.Name == types.ConfigMapSwarmIdentity {
+		if !swarmUserObject(c.ObjectMeta) {
 			continue
 		}
 		if !matchesSwarmListFilters(args, swarmID(string(c.UID)), swarmObjectName(c.ObjectMeta), c.Labels) {
@@ -1766,9 +1776,10 @@ func (a *KubernetesDockerAdapter) SwarmInspectConfig(ctx context.Context, id str
 		return nil, fmt.Errorf("unable to list configs: %w", err)
 	}
 	for _, c := range cms.Items {
-		if swarmID(string(c.UID)) == id || c.Name == id ||
-			c.Annotations["d2k.portainer.io/swarm-name"] == id ||
-			sanitiseResourceName(id) == c.Name {
+		if !swarmUserObject(c.ObjectMeta) {
+			continue
+		}
+		if swarmID(string(c.UID)) == id || c.Name == id || swarmObjectName(c.ObjectMeta) == id {
 			return kubeConfigMapToSwarm(c), nil
 		}
 	}
@@ -1784,10 +1795,11 @@ func (a *KubernetesDockerAdapter) SwarmDeleteConfig(ctx context.Context, id stri
 		return fmt.Errorf("unable to list configs: %w", err)
 	}
 	for _, c := range cms.Items {
-		if swarmID(string(c.UID)) == id || c.Name == id ||
-			c.Annotations["d2k.portainer.io/swarm-name"] == id ||
-			sanitiseResourceName(id) == c.Name {
-			return a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{})
+		if !swarmUserObject(c.ObjectMeta) {
+			continue
+		}
+		if swarmID(string(c.UID)) == id || c.Name == id || swarmObjectName(c.ObjectMeta) == id {
+			return a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}})
 		}
 	}
 	return errdefs.NotFound(fmt.Errorf("config %q not found", id))
@@ -1867,7 +1879,12 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 	})
 	if secrets != nil {
 		for _, s := range secrets.Items {
-			_ = a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{})
+			if !swarmUserObject(s.ObjectMeta) {
+				continue
+			}
+			if err := a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+				return err
+			}
 		}
 	}
 
@@ -1877,7 +1894,12 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 	})
 	if cms != nil {
 		for _, c := range cms.Items {
-			_ = a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{})
+			if !swarmUserObject(c.ObjectMeta) {
+				continue
+			}
+			if err := a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+				return err
+			}
 		}
 	}
 
@@ -2478,6 +2500,20 @@ func podImage(p corev1.Pod) string {
 	return ""
 }
 
+// Internal state is not a Docker config or secret, even when it carries Swarm labels.
+func reservedSwarmObjectName(name string) bool {
+	return name == types.ConfigMapSwarmIdentity || name == TLSSecretName || name == ClientTLSSecretName || name == tlsBootstrapName ||
+		strings.HasPrefix(name, "d2k-health-") || strings.HasPrefix(name, "d2k-network-")
+}
+
+func swarmUserObject(meta metav1.ObjectMeta) bool {
+	name := meta.Annotations["d2k.portainer.io/swarm-name"]
+	return meta.UID != "" && meta.DeletionTimestamp == nil && len(meta.OwnerReferences) == 0 &&
+		!reservedSwarmObjectName(meta.Name) && meta.Labels[legacyNetworkStateLabel] != "true" &&
+		meta.Labels[types.LabelManagedBy] == types.LabelManagedByValue && meta.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue &&
+		name != "" && sanitiseResourceName(name) == meta.Name
+}
+
 // swarmObjectName returns the Swarm name of a secret or config: the original
 // name stored at create time, falling back to the Kubernetes name.
 func swarmObjectName(meta metav1.ObjectMeta) string {
@@ -2556,9 +2592,7 @@ func swarmLabels(extra map[string]string) map[string]string {
 		types.LabelManagedBy:      types.LabelManagedByValue,
 		types.LabelSwarmManagedBy: types.LabelSwarmManagedByValue,
 	}
-	for k, v := range extra {
-		labels[k] = v
-	}
+	addDockerLabels(labels, extra)
 	return labels
 }
 

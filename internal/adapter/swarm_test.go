@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -225,7 +226,7 @@ func TestSwarmCreateServiceSecretMustBeManaged(t *testing.T) {
 		t.Fatal("Deployment was created for a service mounting an unmanaged secret")
 	}
 
-	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app_db_password"))); err != nil {
+	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app-db-password"))); err != nil {
 		t.Fatalf("SwarmCreateService() with managed secret error: %v", err)
 	}
 }
@@ -247,7 +248,7 @@ func TestSwarmCreateServiceConfigMustBeManaged(t *testing.T) {
 		t.Fatal("Deployment was created for a service mounting an unmanaged config")
 	}
 
-	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app_nginx_conf"))); err != nil {
+	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app-nginx-conf"))); err != nil {
 		t.Fatalf("SwarmCreateService() with managed config error: %v", err)
 	}
 }
@@ -387,5 +388,73 @@ func TestSwarmUpdateTargetsNamedApplicationContainer(t *testing.T) {
 		if action.GetVerb() == "update" || action.GetVerb() == "patch" {
 			t.Fatalf("invalid target mutated a resource: %v", action)
 		}
+	}
+}
+
+func TestSwarmConfigsExcludeInternalState(t *testing.T) {
+	ctx := context.Background()
+	internal := &corev1.ConfigMap{ObjectMeta: swarmObjectMeta(swarmLifecycleConfigMapName("web"), "internal-uid", "app"), Data: map[string]string{swarmLifecycleStateDataKey: "{}"}}
+	identity := &corev1.ConfigMap{ObjectMeta: swarmObjectMeta(types.ConfigMapSwarmIdentity, "identity-uid", "app")}
+	user := &corev1.ConfigMap{ObjectMeta: swarmObjectMeta("user-config", "user-uid", "app")}
+	a, client := newTestAdapter(t, internal, identity, user)
+	configs, err := a.SwarmListConfigs(ctx, filters.NewArgs())
+	if err != nil || !slices.Equal(specNames(configs), []string{"user-config"}) {
+		t.Fatalf("internal state exposed: %v, %v", configs, err)
+	}
+	for _, cm := range []*corev1.ConfigMap{internal, identity} {
+		for _, ref := range []string{cm.Name, swarmID(string(cm.UID))} {
+			if _, err := a.SwarmInspectConfig(ctx, ref); !errdefs.IsNotFound(err) {
+				t.Fatalf("internal config inspect %q: %v", ref, err)
+			}
+			if err := a.SwarmDeleteConfig(ctx, ref); !errdefs.IsNotFound(err) {
+				t.Fatalf("internal config delete %q: %v", ref, err)
+			}
+		}
+		if _, err := a.SwarmCreateConfig(ctx, strings.NewReader(fmt.Sprintf(`{"Name":%q,"Data":"user"}`, cm.Name))); !errdefs.IsInvalidParameter(err) {
+			t.Fatalf("reserved name accepted: %v", err)
+		}
+		body := fmt.Sprintf(`{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx","Configs":[{"ConfigName":%q,"File":{"Name":"config"}}]}}}`, cm.Name)
+		if _, err := a.SwarmCreateService(ctx, strings.NewReader(body)); !errdefs.IsInvalidParameter(err) {
+			t.Fatalf("internal state mount accepted: %v", err)
+		}
+		if _, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, cm.Name, metav1.GetOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.SwarmDeleteConfig(ctx, "user-config"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSwarmStackObjectIdentityAndContent(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAdapter(t,
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "native", Namespace: testNamespace, UID: "native-secret"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "native", Namespace: testNamespace, UID: "native-config"}},
+	)
+	for _, create := range []func(context.Context, io.Reader) (map[string]any, error){a.SwarmCreateSecret, a.SwarmCreateConfig} {
+		body := func(name, stack, data string) io.Reader {
+			return strings.NewReader(fmt.Sprintf(`{"Name":%q,"Labels":{"com.docker.stack.namespace":%q},"Data":%q}`, name, stack, data))
+		}
+		if _, err := create(ctx, body("native", "app", "YQ==")); !errdefs.IsConflict(err) {
+			t.Fatalf("native object adopted: %v", err)
+		}
+		first, err := create(ctx, body("app_data", "app", "YQ=="))
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := create(ctx, body("app_data", "app", "YQ=="))
+		if err != nil || first["ID"] != again["ID"] {
+			t.Fatalf("identical redeploy: %v, %v", again, err)
+		}
+		for _, req := range []io.Reader{body("app-data", "app", "YQ=="), body("app_data", "other", "YQ=="), body("app_data", "app", "Yg==")} {
+			if _, err := create(ctx, req); !errdefs.IsConflict(err) {
+				t.Fatalf("colliding object adopted: %v", err)
+			}
+		}
+	}
+	labels := swarmLabels(map[string]string{types.LabelManagedBy: "foreign", legacyNetworkStateLabel: "true"})
+	if labels[types.LabelManagedBy] != types.LabelManagedByValue || labels[legacyNetworkStateLabel] != "" {
+		t.Fatalf("reserved labels overwritten: %v", labels)
 	}
 }
