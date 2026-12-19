@@ -1892,7 +1892,6 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 	})
 }
 
-
 func (a *KubernetesDockerAdapter) removeStackWorkloads(ctx context.Context, stackName string) error {
 	defer a.lockIsolation()()
 	a.workloadMu.Lock()
