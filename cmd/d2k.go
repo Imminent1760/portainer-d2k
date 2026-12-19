@@ -112,6 +112,10 @@ func serve() {
 	}
 	log.Info().Str("context", "Startup").Str("namespace", cfg.Namespace).Msg("Connected to Kubernetes namespace")
 
+	if err := a.ValidateNamespaceAdmission(ctx); err != nil {
+		log.Fatal().Err(err).Msg("Namespace admission preflight failed; install the d2k admission policy and use its restricted ServiceAccount")
+	}
+
 	if err := a.ValidateNetworkIsolationMode(ctx); err != nil {
 		log.Fatal().Err(err).Msg("Unable to validate network isolation mode")
 	}

@@ -1,5 +1,5 @@
 # Cluster-wide admission policy for every d2k install on the cluster.
-# Apply it once per cluster, before or after the installs
+# Apply it once per cluster, before starting any installs
 # (kubectl apply -f deploy/admission-policy.yaml), and keep it while any
 # d2k install remains: deleting an install (deploy/kubernetes.yaml) leaves
 # it in place. Requires Kubernetes 1.30 or later.

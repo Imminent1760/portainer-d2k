@@ -11,8 +11,31 @@ umask 077
 ns=e2e-tls-projection
 image working-tree tls-projection
 k apply -f "$ROOT/deploy/admission-policy.yaml" >/dev/null
+# Exercise the actual daemon with its shipped ServiceAccount before the
+# binding exists. Dry-run preflight must refuse to open a listener.
+k delete validatingadmissionpolicybinding d2k-namespace-network-annotations >/dev/null
 namespaces+=("$ns")
 render "$ROOT/deploy/kubernetes.yaml" "$ns" tls-projection false | k apply -f - >/dev/null
+rejected=0
+for _ in $(seq 60); do
+  if k -n "$ns" logs deployment/d2k 2>/dev/null | grep -q "Namespace admission preflight failed"; then
+    rejected=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$rejected" != 1 ]]; then
+  echo "FAIL missing policy binding did not produce startup rejection" >&2
+  k -n "$ns" logs deployment/d2k >&2 || true
+  exit 1
+fi
+if [[ "$(k -n "$ns" get deployment d2k -o jsonpath='{.status.readyReplicas}')" =~ ^[1-9] ]]; then
+  echo "FAIL daemon became ready without policy binding" >&2
+  exit 1
+fi
+echo "PASS actual daemon refuses to serve without namespace admission binding"
+k apply -f "$ROOT/deploy/admission-policy.yaml" >/dev/null
+k -n "$ns" rollout restart deployment/d2k >/dev/null
 k -n "$ns" rollout status deployment/d2k --timeout=240s
 old=$(client_cert "$ns")
 pod=$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.name}')
