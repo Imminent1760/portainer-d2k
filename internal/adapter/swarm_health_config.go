@@ -50,8 +50,12 @@ func (a *KubernetesDockerAdapter) configureSwarmHealth(d *appsv1.Deployment, spe
 		}
 	}
 	if enabled {
+		c, err := swarmServiceContainer(d)
+		if err != nil {
+			return err
+		}
 		gates = append(gates, corev1.PodReadinessGate{ConditionType: gate})
-		d.Spec.Template.Spec.Containers[0].ReadinessProbe = nil
+		c.ReadinessProbe = nil
 	}
 	d.Spec.Template.Spec.ReadinessGates = gates
 	policy, err := decodeSwarmHealthRestartPolicyStrict(d.Annotations[types.AnnotationSwarmRestartPolicy])

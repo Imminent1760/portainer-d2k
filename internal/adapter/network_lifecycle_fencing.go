@@ -51,6 +51,14 @@ func (a *KubernetesDockerAdapter) pinIsolationMutation(ctx context.Context, d *a
 	return context.WithValue(ctx, isolationMutationKey{}, isolationMutationIdentity{name: d.Name, uid: d.UID, token: d.Labels[isolationMemberLabel]}), nil
 }
 
+// A Swarm service is changed through the service API, not container mutations.
+func (a *KubernetesDockerAdapter) pinStandaloneMutation(ctx context.Context, d *appsv1.Deployment, ref string) (context.Context, error) {
+	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
+		return ctx, errdefs.Conflict(fmt.Errorf("container is managed by swarm: use the service API instead"))
+	}
+	return a.pinIsolationMutation(ctx, d, ref)
+}
+
 // Re-read the pinned workload before starting or deleting a Pod. Deployment
 // Update itself carries resourceVersion; Pod DELETE has its own preconditions.
 // There is still no atomic cross-object transaction in Kubernetes.

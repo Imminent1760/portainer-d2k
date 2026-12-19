@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 
+	"github.com/portainer/d2k/internal/errdefs"
 	"github.com/portainer/d2k/internal/types"
 )
 
@@ -44,6 +45,15 @@ func swarmHealthGateEnabled(spec corev1.PodSpec) bool {
 		}
 	}
 	return false
+}
+
+func swarmServiceContainer(d *appsv1.Deployment) (*corev1.Container, error) {
+	for i := range d.Spec.Template.Spec.Containers {
+		if d.Spec.Template.Spec.Containers[i].Name == d.Name {
+			return &d.Spec.Template.Spec.Containers[i], nil
+		}
+	}
+	return nil, errdefs.Conflict(fmt.Errorf("service %q has no named application container", d.Name))
 }
 
 func swarmTargetContainerName(p corev1.Pod) string {

@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -349,5 +350,42 @@ func TestServiceVolumeNamesSharingAPVCName(t *testing.T) {
 	}
 	if _, err := a.InspectVolume(ctx, "db-data"); !errdefs.IsNotFound(err) {
 		t.Errorf("inspect of another name for the service's volume = %v, want not found", err)
+	}
+}
+
+func TestSwarmUpdateTargetsNamedApplicationContainer(t *testing.T) {
+	ctx := context.Background()
+	d := deployment("web", "web-uid", swarmManaged("web"))
+	sidecar := corev1.Container{Name: "proxy", Image: "proxy:old", Env: []corev1.EnvVar{{Name: "MODE", Value: "proxy"}}, ReadinessProbe: &corev1.Probe{}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{sidecar, {Name: "web", Image: "web:old"}}
+	a, client := newTestAdapter(t, d)
+	a.swarmHealthController = true
+	const body = `{"TaskTemplate":{"ContainerSpec":{"Image":"web:new","Env":["MODE=new"],"Healthcheck":{"Test":["CMD","true"]}}}}`
+	if err := a.SwarmUpdateService(ctx, "web", strings.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.AppsV1().Deployments(testNamespace).Get(ctx, d.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := current.Spec.Template.Spec.Containers[0]; !reflect.DeepEqual(got, sidecar) {
+		t.Fatalf("sidecar mutated: %+v", got)
+	}
+	c := current.Spec.Template.Spec.Containers[1]
+	if c.Image != "web:new" || len(c.Env) != 1 || c.Env[0].Value != "new" || c.ReadinessProbe != nil || !swarmHealthGateEnabled(current.Spec.Template.Spec) {
+		t.Fatalf("wrong application container or health gate: %+v", c)
+	}
+	current.Spec.Template.Spec.Containers = []corev1.Container{sidecar, {Name: "other", Image: "other:old"}}
+	if _, err := client.AppsV1().Deployments(testNamespace).Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	client.ClearActions()
+	if err := a.SwarmUpdateService(ctx, "web", strings.NewReader(body)); !errdefs.IsConflict(err) {
+		t.Fatalf("ambiguous target was accepted: %v", err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "update" || action.GetVerb() == "patch" {
+			t.Fatalf("invalid target mutated a resource: %v", action)
+		}
 	}
 }

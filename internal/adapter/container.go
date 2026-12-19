@@ -485,12 +485,9 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	if getErr != nil {
 		return getErr
 	}
-	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
-	}
-	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
-		return errdefs.Conflict(fmt.Errorf("cannot stop a container that is managed by swarm: use docker service scale instead"))
 	}
 	if runsAsPod(*d) {
 		return a.stopPod(ctx, d, timeout)
@@ -563,7 +560,7 @@ func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name strin
 	if err := validateStoredDockerHealth(d); err != nil {
 		return err
 	}
-	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
 	}
@@ -680,7 +677,7 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 	if err != nil {
 		return err
 	}
-	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
 	}
@@ -719,15 +716,12 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	if getErr != nil {
 		return fmt.Errorf("unable to resolve container identity: %w", getErr)
 	}
-	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
 	}
 	if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
 		return errdefs.Forbidden(fmt.Errorf("container is not managed by d2k"))
-	}
-	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
-		return errdefs.Conflict(fmt.Errorf("cannot remove a running container that is managed by swarm: use docker service rm instead"))
 	}
 	// From here the removal runs to the end even if the client goes (Ctrl-C):
 	// stopping between steps would leave the container's Services behind.
@@ -838,6 +832,13 @@ func (a *KubernetesDockerAdapter) RenameContainer(ctx context.Context, nameOrID,
 		return err
 	}
 
+	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
+	if err != nil {
+		return err
+	}
+	if _, err := a.pinStandaloneMutation(ctx, d, nameOrID); err != nil {
+		return err
+	}
 	if err := validateContainerName(newName); err != nil {
 		return err
 	}
@@ -850,13 +851,11 @@ func (a *KubernetesDockerAdapter) RenameContainer(ctx context.Context, nameOrID,
 		return errdefs.Conflict(fmt.Errorf("container name %q is already in use", newName))
 	}
 
-	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"annotations": map[string]string{types.AnnotationDockerName: newName}},
-	})
-	if err != nil {
-		return err
+	if d.Annotations == nil {
+		d.Annotations = map[string]string{}
 	}
-	if _, err := a.client.AppsV1().Deployments(a.namespace).Patch(ctx, resolved, k8stypes.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	d.Annotations[types.AnnotationDockerName] = newName
+	if _, err := a.client.AppsV1().Deployments(a.namespace).Update(ctx, d, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("unable to rename container %q: %w", nameOrID, err)
 	}
 	return nil
@@ -1892,6 +1891,10 @@ func (a *KubernetesDockerAdapter) ConnectNetwork(ctx context.Context, networkNam
 			return fmt.Errorf("unable to get deployment %q: %w", resolved, err)
 		}
 
+		ctx, err = a.pinStandaloneMutation(ctx, d, containerNameOrID)
+		if err != nil {
+			return err
+		}
 		networks := slices.DeleteFunc(containerNetworks(*d), func(n string) bool { return n == name })
 		if connect {
 			networks = append(networks, name)

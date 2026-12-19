@@ -2722,14 +2722,14 @@ func validateSwarmServiceSpec(spec swarmServiceSpec) error {
 // applySwarmServiceUpdate is replayed against the latest resource version,
 // never against a snapshot of an earlier service generation.
 func applySwarmServiceUpdate(target *appsv1.Deployment, spec swarmServiceSpec) error {
-	if len(target.Spec.Template.Spec.Containers) == 0 {
-		return errdefs.InvalidParameter(fmt.Errorf("service has no container"))
+	c, err := swarmServiceContainer(target)
+	if err != nil {
+		return err
 	}
 	if target.Annotations == nil {
 		target.Annotations = map[string]string{}
 	}
 	cs := spec.TaskTemplate.ContainerSpec
-	c := &target.Spec.Template.Spec.Containers[0]
 	if cs.Image != "" {
 		c.Image = cs.Image
 		target.Annotations[types.AnnotationImageRef] = cs.Image

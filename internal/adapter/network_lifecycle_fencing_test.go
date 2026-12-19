@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/portainer/d2k/internal/errdefs"
 	"github.com/portainer/d2k/internal/types"
 )
 
@@ -133,5 +134,37 @@ func TestFlatLifecycleConflictCannotRebindWorkload(t *testing.T) {
 	current, err := client.AppsV1().Deployments(testNamespace).Get(ctx, old.Name, metav1.GetOptions{})
 	if err != nil || current.UID != replacement.UID || current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
 		t.Fatalf("replacement workload mutated: %v %v", current, err)
+	}
+}
+
+func TestStandaloneMutationsRejectSwarmWorkloads(t *testing.T) {
+	ctx := context.Background()
+	d := deployment("web", "web-uid", swarmManaged("web"))
+	d.Spec.Replicas = ptr(int32(0))
+	a, client := newTestAdapter(t, d)
+	operations := []struct {
+		name string
+		run  func() error
+	}{
+		{"start", func() error { return a.StartContainer(ctx, "web") }},
+		{"stop", func() error { return a.StopContainer(ctx, "web", nil) }},
+		{"restart", func() error { return a.RestartContainer(ctx, "web", nil) }},
+		{"remove", func() error { return a.RemoveContainer(ctx, "web") }},
+		{"rename", func() error { return a.RenameContainer(ctx, "web", "renamed") }},
+		{"connect", func() error { return a.ConnectNetwork(ctx, "bridge", "web", true) }},
+	}
+	for _, op := range operations {
+		t.Run(op.name, func(t *testing.T) {
+			client.ClearActions()
+			if err := op.run(); !errdefs.IsConflict(err) {
+				t.Fatalf("standalone mutation was not refused: %v", err)
+			}
+			for _, action := range client.Actions() {
+				switch action.GetVerb() {
+				case "create", "update", "patch", "delete", "delete-collection":
+					t.Fatalf("Swarm workload mutation attempted: %v", action)
+				}
+			}
+		})
 	}
 }
