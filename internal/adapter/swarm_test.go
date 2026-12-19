@@ -478,3 +478,41 @@ func TestSwarmStackObjectIdentityAndContent(t *testing.T) {
 		t.Fatalf("reserved labels overwritten: %v", labels)
 	}
 }
+
+func TestSwarmServiceReferencePrecedence(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newTestAdapter(t,
+		deployment("alpha", "aaaaaaaa-1000-0000-0000-000000000000", swarmManaged("alpha")),
+		deployment("beta", "aaaaaaaa-2000-0000-0000-000000000000", swarmManaged("beta")),
+		deployment("aaaa", "bbbbbbbb-0000-0000-0000-000000000000", swarmManaged("aaaa")),
+	)
+	d, err := a.resolveSwarmService(ctx, "aaaa")
+	if err != nil || d.Name != "aaaa" {
+		t.Fatalf("exact name did not win: %v, %v", d, err)
+	}
+	if _, err := a.resolveSwarmService(ctx, "aaaaaaaa"); !errdefs.IsConflict(err) {
+		t.Fatalf("ambiguous prefix: %v", err)
+	}
+	d, err = a.resolveSwarmService(ctx, "aaaaaaaa1")
+	if err != nil || d.Name != "alpha" {
+		t.Fatalf("unique prefix did not resolve: %v, %v", d, err)
+	}
+	if err := a.SwarmDeleteService(ctx, "aaaaaaaa"); !errdefs.IsConflict(err) {
+		t.Fatalf("ambiguous delete: %v", err)
+	}
+}
+
+func TestSwarmUpdateRejectsStaleVersion(t *testing.T) {
+	ctx := context.Background()
+	d := deployment("web", "cccccccc-0000-0000-0000-000000000000", swarmManaged("web"))
+	d.Generation = 8
+	a, client := newTestAdapter(t, d)
+	body := `{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx:1.27"}}}`
+	if err := a.SwarmUpdateService(ctx, "web", strings.NewReader(body), 7); !errdefs.IsConflict(err) {
+		t.Fatalf("stale version update: %v", err)
+	}
+	actual, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil || !reflect.DeepEqual(actual.Spec, d.Spec) {
+		t.Fatalf("stale update modified deployment: %v", err)
+	}
+}

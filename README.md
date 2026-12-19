@@ -173,7 +173,7 @@ docker --context d2k run -d --gpus all --name ml-job pytorch/pytorch:latest
 
 Swarm emulation limits a service to 4,096 desired replicas and a task-list response to 16,384 current/synthetic/historical tasks. Oversized native state is refused rather than partially reported. The health-controller state also has a separate ConfigMap byte limit.
 
-Global mode services (`--mode global`) are deployed as replicated with one replica; the warning is only in d2k's log. `docker service rollback` succeeds and does nothing. `docker node update` (drain, pause, active, labels) is refused with 403: manage nodes with kubectl. Port conflict detection across services is not enforced.
+Global mode services (`--mode global`) are deployed as replicated with one replica; the warning is only in d2k's log. `docker service rollback` is refused with 501 because restoring the complete service state is not implemented. Service updates with a supplied version reject stale versions; ambiguous service IDs are refused. `docker node update` (drain, pause, active, labels) is refused with 403: manage nodes with kubectl. Port conflict detection across services is not enforced.
 
 ---
 
