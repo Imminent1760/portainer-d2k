@@ -57,4 +57,28 @@ jobs:
           outputs: type=oci,dest=/tmp/d2k.oci.tar
           sbom: true
           provenance: mode=max
-      - run: test -s /tmp/d2k.oci.tar
+      - name: Verify non-root OCI configuration for both platforms
+        run: |
+          python3 - <<'PY'
+          import json
+          import tarfile
+
+          with tarfile.open("/tmp/d2k.oci.tar") as archive:
+              def read(path):
+                  return json.load(archive.extractfile(path))
+
+              def blob(digest):
+                  return read("blobs/" + digest.replace(":", "/", 1))
+
+              seen = set()
+              for descriptor in read("index.json")["manifests"]:
+                  platform = descriptor.get("platform", {})
+                  arch = platform.get("architecture")
+                  if platform.get("os") != "linux" or arch not in {"amd64", "arm64"}:
+                      continue
+                  manifest = blob(descriptor["digest"])
+                  config = blob(manifest["config"]["digest"])
+                  assert config["config"]["User"] == "65532:65532", (arch, config["config"])
+                  seen.add(arch)
+              assert seen == {"amd64", "arm64"}, seen
+          PY

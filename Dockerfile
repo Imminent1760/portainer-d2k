@@ -19,4 +19,6 @@ FROM scratch
 COPY --from=builder /build/d2k /d2k
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
+USER 65532:65532
+
 ENTRYPOINT ["/d2k"]
