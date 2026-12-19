@@ -15,8 +15,24 @@ namespaces+=("$ns")
 render "$ROOT/deploy/kubernetes.yaml" "$ns" tls-projection false | k apply -f - >/dev/null
 k -n "$ns" rollout status deployment/d2k --timeout=240s
 old=$(client_cert "$ns")
-pod_uid=$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.uid}')
-k -n "$ns" port-forward svc/d2k 26783:2376 >"$WORKDIR/forward.log" 2>&1 &
+pod=$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.name}')
+identity() {
+  k -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}:{.status.containerStatuses[0].containerID}:{.status.containerStatuses[0].restartCount}'
+}
+original=$(identity)
+diagnostics() {
+  local status=$?
+  if (( status != 0 )); then
+    k -n "$ns" get pods -o wide >&2 || true
+    k -n "$ns" logs "$pod" --tail=100 >&2 || true
+    k -n "$ns" get events --sort-by=.lastTimestamp >&2 || true
+    cat "$WORKDIR/forward.log" >&2 || true
+  fi
+  cleanup || true
+  exit "$status"
+}
+trap diagnostics EXIT
+k -n "$ns" port-forward "pod/$pod" 26783:2376 >"$WORKDIR/forward.log" 2>&1 &
 forwards+=($!)
 ping() {
   curl -q --silent --fail --max-time 3 --cacert "$1/ca.pem" --cert "$2/cert.pem" --key "$2/key.pem" https://localhost:26783/_ping
@@ -37,10 +53,29 @@ echo "PASS generated TLS projected and real daemon accepts client"
 k -n "$ns" create secret generic d2k-tls --from-file="$WORKDIR/rotated/server" --dry-run=client -o yaml | k apply -f - >/dev/null
 next="$WORKDIR/rotated/client"
 eventually_ping "$next" "$next"
-if ping "$next" "$old" >/dev/null 2>&1; then
-  echo "FAIL old client trust survived projected rotation" >&2
-  exit 1
-fi
-[[ "$(ping "$next" "$next")" == OK ]]
-[[ "$pod_uid" == "$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.uid}')" ]]
-echo "PASS rotated projection accepted; old client denied; unchanged daemon Pod"
+# Confirm rejection of the old credential with the new server CA, bracketed
+# by successful fresh TLS handshakes to the same Pod and process.
+for attempt in 1 2 3; do
+  eventually_ping "$next" "$next"
+  if ping "$next" "$old" >"$WORKDIR/old-client.out" 2>"$WORKDIR/old-client.err"; then
+    echo "FAIL old client trust survived projected rotation" >&2
+    exit 1
+  else
+    status=$?
+    case "$status" in
+      35|56) ;; # TLS handshake or receive alert; require positive controls below.
+      *) echo "FAIL unexpected old-client curl status: $status" >&2; cat "$WORKDIR/old-client.err" >&2; exit 1 ;;
+    esac
+  fi
+  if [[ "$(ping "$next" "$next")" == OK ]]; then
+    if [[ "$original" != "$(identity)" ]]; then
+      echo "FAIL daemon identity or restart count changed during rotation" >&2
+      exit 1
+    fi
+    echo "PASS rotated projection accepted; old client denied; unchanged daemon process"
+    exit 0
+  fi
+  echo "Transient positive-control interruption on attempt $attempt" >&2
+done
+echo "FAIL unable to bracket old-client rejection with positive controls" >&2
+exit 1

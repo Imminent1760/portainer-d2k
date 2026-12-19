@@ -4,12 +4,6 @@ on:
     branches:
       - feature/healthchecks-1.3.1
       - integration/1.3.1
-    paths:
-      - '**/*.go'
-      - 'go.mod'
-      - 'go.sum'
-      - 'deploy/**'
-      - '.github/workflows/forward-port-kind.yml'
   workflow_dispatch:
 
 permissions:
