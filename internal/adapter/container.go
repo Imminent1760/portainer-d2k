@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
@@ -1187,7 +1186,7 @@ func deploymentToSummary(d appsv1.Deployment, pods []corev1.Pod) ContainerSummar
 		ID:      containerID(d.UID),
 		Names:   []string{"/" + dockerName(d)},
 		Image:   d.Annotations[types.AnnotationImageRef],
-		ImageID: runningImageID(pods),
+		ImageID: runningImageID(d, pods),
 		Status:  status,
 		State:   state,
 		Created: d.CreationTimestamp.Unix(),
@@ -1202,14 +1201,16 @@ func deploymentToSummary(d appsv1.Deployment, pods []corev1.Pod) ContainerSummar
 // runningImageID returns the ID of the image a container's pods run: the
 // digest a pod reports, as docker images lists it, or "" before a pod runs
 // it.
-func runningImageID(pods []corev1.Pod) string {
+func runningImageID(d appsv1.Deployment, pods []corev1.Pod) string {
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	if target == "" {
+		return ""
+	}
 	for _, p := range pods {
 		for _, status := range p.Status.ContainerStatuses {
-			if digest := digestName(status.ImageID); digest != "" {
-				if named, err := reference.ParseNormalizedNamed(digest); err == nil {
-					if canonical, ok := named.(reference.Canonical); ok {
-						return canonical.Digest().String()
-					}
+			if status.Name == target {
+				if id := runtimeImageID(digestName(status.ImageID)); id != "" {
+					return id
 				}
 			}
 		}

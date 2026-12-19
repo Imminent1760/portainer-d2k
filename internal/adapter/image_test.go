@@ -141,3 +141,32 @@ func TestContainerNamesItsImage(t *testing.T) {
 		t.Errorf("ListUsedImages() = %+v, %v; want nginx, by the container's image ID", images, err)
 	}
 }
+
+func TestBareRuntimeDigestAndManagedImage(t *testing.T) {
+	p := usedPod(testNamespace, "web-pod", "web", "nginx:alpine", "containerd://"+nginxDigest)
+	p.Status.ContainerStatuses = append([]corev1.ContainerStatus{{Name: "sidecar", Image: "redis:7", ImageID: "docker.io/library/redis@" + redisDigest}}, p.Status.ContainerStatuses...)
+	a, _ := newTestAdapter(t, stoppedContainer("web", "nginx:alpine"), p)
+	images, err := a.ListUsedImages(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, img := range images {
+		if img.ID == nginxDigest {
+			found = true
+			if len(img.RepoDigests) != 0 || len(img.RepoTags) != 1 || img.RepoTags[0] != "nginx:alpine" {
+				t.Fatalf("bare runtime digest metadata = %+v", img)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("bare runtime image missing from %v", images)
+	}
+	containers, err := a.ListContainers(context.Background(), true)
+	if err != nil || len(containers) != 1 || containers[0].ImageID != nginxDigest {
+		t.Fatalf("managed workload image readback = %+v, %v", containers, err)
+	}
+	if got := digestName("containerd://sha256:invalid"); got != "" {
+		t.Fatalf("invalid digest accepted: %q", got)
+	}
+}

@@ -165,10 +165,10 @@ func imageSummary(nodeImage corev1.ContainerImage) image.Summary {
 // reports it: by its reference and digest, without a size.
 func podImageSummary(ref, digest string) image.Summary {
 	summary := image.Summary{RepoTags: []string{}, RepoDigests: []string{}, Labels: map[string]string{}, SharedSize: -1}
-	if named, err := reference.ParseNormalizedNamed(digest); err == nil {
-		summary.RepoDigests = append(summary.RepoDigests, reference.FamiliarString(named))
-		if canonical, ok := named.(reference.Canonical); ok {
-			summary.ID = canonical.Digest().String()
+	summary.ID = runtimeImageID(digest)
+	if strings.Contains(digest, "@") {
+		if named, err := reference.ParseNormalizedNamed(digest); err == nil {
+			summary.RepoDigests = append(summary.RepoDigests, reference.FamiliarString(named))
 		}
 	}
 	if named, err := reference.ParseNormalizedNamed(ref); err == nil {
@@ -179,17 +179,42 @@ func podImageSummary(ref, digest string) image.Summary {
 	return summary
 }
 
-// digestName returns the full name@digest of a pod's image ID, as nodes
-// name their images, or "" when it has none. The runtime may prefix the ID,
-// as docker-pullable://.
+// digestName normalizes a named image digest or preserves a valid bare
+// runtime digest. A bare digest is not evidence of a registry manifest digest.
 func digestName(imageID string) string {
 	if i := strings.Index(imageID, "://"); i >= 0 {
 		imageID = imageID[i+3:]
 	}
 	if !strings.Contains(imageID, "@") {
+		if validBareImageID(imageID) {
+			return imageID
+		}
 		return ""
 	}
 	return normalizedName(imageID)
+}
+
+func validBareImageID(id string) bool {
+	raw, ok := strings.CutPrefix(id, "sha256:")
+	if !ok || len(raw) != sha256.Size*2 || raw != strings.ToLower(raw) {
+		return false
+	}
+	_, err := hex.DecodeString(raw)
+	return err == nil
+}
+
+// runtimeImageID returns the exact digest the runtime reported, without
+// inventing a repository association for a bare ID.
+func runtimeImageID(digest string) string {
+	if validBareImageID(digest) {
+		return digest
+	}
+	if named, err := reference.ParseNormalizedNamed(digest); err == nil {
+		if canonical, ok := named.(reference.Canonical); ok {
+			return canonical.Digest().String()
+		}
+	}
+	return ""
 }
 
 // normalizedName returns the full name of an image reference, as nodes name
