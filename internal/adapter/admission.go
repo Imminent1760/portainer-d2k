@@ -68,6 +68,9 @@ func (a *KubernetesDockerAdapter) checkAdmission(ctx context.Context, name strin
 	if a.dryRunPod == nil {
 		return nil, nil
 	}
+	// Dry-run serialization may populate caches in resource.Quantity values.
+	// Keep the caller's fenced template independent of the admission request.
+	tmpl = *tmpl.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: name + "-", Namespace: a.namespace, Labels: tmpl.Labels, Annotations: tmpl.Annotations},
 		Spec:       tmpl.Spec,

@@ -8,6 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -251,5 +252,31 @@ func TestDeleteUnchangedDeploymentRetriesOnlyControllerStatus(t *testing.T) {
 				t.Fatalf("stale removal mutated changed workload: err=%v, attempts=%d, current=%v, getErr=%v", err, attempts, current, getErr)
 			}
 		})
+	}
+}
+
+func TestDirectStartFenceComparesQuantityValues(t *testing.T) {
+	ctx := context.Background()
+	d := deployment("job", "job-uid", managed())
+	d.Generation = 1
+	d.Spec.Template.Spec.Volumes = []corev1.Volume{{
+		Name: "shm",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+			Medium: corev1.StorageMediumMemory, SizeLimit: ptr(resource.MustParse("64Mi")),
+		}},
+	}}
+	a, _ := newTestAdapter(t, d)
+	pinned, err := a.pinIsolationMutation(ctx, d, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := d.DeepCopy()
+	expected.Spec.Template.Spec.Volumes[0].EmptyDir.SizeLimit = ptr(resource.MustParse("67108864"))
+	if err := a.verifyIsolationPodTemplate(pinned, expected); err != nil {
+		t.Fatalf("equivalent quantity rejected: %v", err)
+	}
+	expected.Spec.Template.Spec.Volumes[0].EmptyDir.SizeLimit = ptr(resource.MustParse("128Mi"))
+	if err := a.verifyIsolationPodTemplate(pinned, expected); !errdefs.IsConflict(err) {
+		t.Fatalf("changed quantity accepted: %v", err)
 	}
 }

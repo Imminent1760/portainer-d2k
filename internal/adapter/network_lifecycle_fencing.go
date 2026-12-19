@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -153,7 +154,7 @@ func (a *KubernetesDockerAdapter) verifyIsolationPodTemplate(ctx context.Context
 	if err != nil {
 		return err
 	}
-	if current.UID != expected.UID || current.Generation != expected.Generation || !reflect.DeepEqual(current.Spec.Template, expected.Spec.Template) {
+	if current.UID != expected.UID || current.Generation != expected.Generation || !apiequality.Semantic.DeepEqual(current.Spec.Template, expected.Spec.Template) {
 		return errdefs.Conflict(fmt.Errorf("workload template changed before direct Pod start"))
 	}
 	return a.checkIsolationLease(ctx)
@@ -188,7 +189,7 @@ func (a *KubernetesDockerAdapter) deleteUnchangedDeployment(ctx context.Context,
 			return err
 		}
 		if current.UID != expected.UID || current.DeletionTimestamp != nil ||
-			!reflect.DeepEqual(intent(current), want) || !reflect.DeepEqual(current.Spec, expected.Spec) {
+			!reflect.DeepEqual(intent(current), want) || !apiequality.Semantic.DeepEqual(current.Spec, expected.Spec) {
 			return errdefs.Conflict(fmt.Errorf("workload %q changed before removal", expected.Name))
 		}
 		if err := a.checkIsolationLease(ctx); err != nil {

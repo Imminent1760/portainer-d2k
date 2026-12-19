@@ -40,6 +40,12 @@ jobs:
         run: |
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveVolumeDeleteRejectsChangedRevision$' -v -count=1 -timeout 5m
+      - name: Fenced deployment deletion against the real API
+        env:
+          D2K_LIVE_TLS: "1"
+        run: |
+          export KUBECONFIG="$HOME/.kube/config"
+          go test -tags livek8s ./internal/adapter -run '^TestLiveDeploymentDeleteRetriesStatusOnly$' -v -count=1 -timeout 5m
       - name: Immutable archive snapshots against the real API
         env:
           D2K_LIVE_TLS: "1"
