@@ -18,12 +18,12 @@ func TestStatsFailsBeforeAnswering(t *testing.T) {
 		t.Fatalf("create = %d %s", rec.Code, rec.Body)
 	}
 
-	// The Deployment reads one inspect makes; stats inspects the container
-	// first, then reads its usage.
-	var gets, allowed atomic.Int64
+	// The Deployment list reads one inspect makes; stats inspects the
+	// container first, then resolves it again to read its usage.
+	var lists, allowed atomic.Int64
 	allowed.Store(-1)
-	client.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if n := gets.Add(1); allowed.Load() >= 0 && n > allowed.Load() {
+	client.PrependReactor("list", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if n := lists.Add(1); allowed.Load() >= 0 && n > allowed.Load() {
 			return true, nil, errors.New("the API server is unavailable")
 		}
 		return false, nil, nil
@@ -31,9 +31,9 @@ func TestStatsFailsBeforeAnswering(t *testing.T) {
 	if rec := do(t, h, "GET", "/containers/web/json", ""); rec.Code != 200 {
 		t.Fatalf("inspect = %d %s", rec.Code, rec.Body)
 	}
-	inspectGets := gets.Load()
-	gets.Store(0)
-	allowed.Store(inspectGets)
+	inspectLists := lists.Load()
+	lists.Store(0)
+	allowed.Store(inspectLists)
 
 	rec := do(t, h, "GET", "/containers/web/stats?stream=false", "")
 	if rec.Code == 200 && rec.Body.Len() == 0 {

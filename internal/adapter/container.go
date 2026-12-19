@@ -502,7 +502,13 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 		return err
 	}
 	if runsAsPod(*d) {
-		return a.stopPod(ctx, d, timeout)
+		if err := a.stopPod(ctx, d, timeout); err != nil {
+			return err
+		}
+		if d.Annotations[types.AnnotationAutoRemove] == "true" && d.Annotations[types.AnnotationRestarting] == "" {
+			return a.removeFinishedRun(ctx, containerID(d.UID), d.Annotations[types.AnnotationStartedAt])
+		}
+		return nil
 	}
 	initial, err := a.lifecyclePods(ctx, d)
 	if err != nil {

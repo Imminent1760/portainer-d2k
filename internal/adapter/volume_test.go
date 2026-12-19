@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -325,5 +326,31 @@ func TestRemoveVolumeRefusesNativePodReference(t *testing.T) {
 	}
 	if _, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "data", metav1.GetOptions{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRemoveVolumeRefusesStoppedStatefulSetReference(t *testing.T) {
+	ctx := context.Background()
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "native", Namespace: testNamespace},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr(int32(0)),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+			}}}}},
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "store"}}},
+		},
+	}
+	a, client := newTestAdapter(t, sts)
+	for _, name := range []string{"data", "store-native-0"} {
+		if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.RemoveVolume(ctx, name); !errdefs.IsConflict(err) {
+			t.Fatalf("native StatefulSet reference to %q not protected: %v", name, err)
+		}
+		if _, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

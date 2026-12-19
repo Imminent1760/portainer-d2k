@@ -345,21 +345,29 @@ func (a *KubernetesDockerAdapter) attached(id string) bool {
 // created with AutoRemove: unless a restart ended the run, or the container
 // runs again.
 func (a *KubernetesDockerAdapter) autoRemove(ctx context.Context, id, startedAt string) {
+	if err := a.removeFinishedRun(ctx, id, startedAt); err != nil && !errdefs.IsConflict(err) {
+		log.Warn().Str("context", "KubernetesAdapter").Str("id", id).Err(err).Msg("Unable to remove a container whose run ended")
+	}
+}
+
+func (a *KubernetesDockerAdapter) removeFinishedRun(ctx context.Context, id, startedAt string) error {
 	// As Docker does, remove it only once its attaches have sent the run's
 	// output (D2K-051): docker run attaches before it starts the container.
 	for deadline := time.Now().Add(attachDrain); a.attached(id) && time.Now().Before(deadline); {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 	// Removal checks the original run and current owned Pod state under
 	// the same local lock used by direct starts.
 	ctx = context.WithValue(ctx, autoRemoveRunKey{}, startedAt)
-	if err := a.RemoveContainer(ctx, id); err != nil && !errdefs.IsNotFound(err) && !errdefs.IsConflict(err) && !errdefs.IsNotModified(err) {
-		log.Warn().Str("context", "KubernetesAdapter").Str("id", id).Err(err).Msg("Unable to remove a container whose run ended")
+	err := a.RemoveContainer(ctx, id)
+	if errdefs.IsNotFound(err) || errdefs.IsNotModified(err) {
+		return nil
 	}
+	return err
 }
 
 // relist records the listed state and returns the events for what changed
