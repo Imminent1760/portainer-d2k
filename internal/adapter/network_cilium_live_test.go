@@ -23,10 +23,42 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	if os.Getenv("D2K_LIVE_CILIUM") != "1" {
 		t.Skip("set D2K_LIVE_CILIUM=1 on a disposable Cilium cluster")
 	}
-	kubeconfig, worldIP := os.Getenv("KUBECONFIG"), os.Getenv("D2K_TEST_WORLD_IP")
-	if kubeconfig == "" || net.ParseIP(worldIP) == nil {
-		t.Fatal("explicit disposable KUBECONFIG and reachable external HTTP fixture are required")
+	kubeconfig := os.Getenv("KUBECONFIG")
+	worldIPs := []string{os.Getenv("D2K_TEST_WORLD_IP")}
+	podCIDRs, serviceCIDRs := "10.244.0.0/16", "10.96.0.0/12"
+	dual := false
+	switch os.Getenv("D2K_E2E_IP_FAMILY") {
+	case "", "ipv4":
+	case "dual":
+		dual = true
+		worldIPs = append(worldIPs, os.Getenv("D2K_TEST_WORLD_IPV6"))
+		podCIDRs += ",fd00:10:244::/56"
+		serviceCIDRs += ",fd00:10:96::/112"
+	default:
+		t.Fatal("unknown fixture IP family")
 	}
+	requireIPs := func(what string, ips []string) {
+		t.Helper()
+		v4, v6 := 0, 0
+		for _, address := range ips {
+			ip := net.ParseIP(address)
+			if ip == nil {
+				t.Fatalf("%s has invalid address %q", what, address)
+			}
+			if ip.To4() != nil {
+				v4++
+			} else {
+				v6++
+			}
+		}
+		if v4 != 1 || (dual && v6 != 1) || (!dual && v6 != 0) {
+			t.Fatalf("%s has unexpected address families: %v (dual=%t)", what, ips, dual)
+		}
+	}
+	if kubeconfig == "" {
+		t.Fatal("explicit disposable KUBECONFIG is required")
+	}
+	requireIPs("external HTTP fixture", worldIPs)
 	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +78,7 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 		defer done()
 		_ = client.CoreV1().Namespaces().Delete(cleanup, ns, metav1.DeleteOptions{})
 	})
-	world, err := parseIsolationCIDRs("10.244.0.0/16", "10.96.0.0/12", "")
+	world, err := parseIsolationCIDRs(podCIDRs, serviceCIDRs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +99,11 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var workers []string
-	nodeIPs := map[string]string{}
+	nodeIPs := map[string][]string{}
 	for _, node := range nodes.Items {
 		for _, address := range node.Status.Addresses {
-			if address.Type == corev1.NodeInternalIP && net.ParseIP(address.Address).To4() != nil {
-				nodeIPs[node.Name] = address.Address
+			if address.Type == corev1.NodeInternalIP {
+				nodeIPs[node.Name] = append(nodeIPs[node.Name], address.Address)
 			}
 		}
 		if _, controlPlane := node.Labels["node-role.kubernetes.io/control-plane"]; !controlPlane {
@@ -81,6 +113,9 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	sort.Strings(workers)
 	if len(workers) < 2 {
 		t.Fatal("cross-node enforcement requires at least two workers")
+	}
+	for _, node := range workers {
+		requireIPs("worker "+node, nodeIPs[node])
 	}
 	for _, network := range []CreateNetworkOptions{
 		{Name: "private-a", Driver: "bridge", Internal: true},
@@ -166,13 +201,24 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	if probeA.Spec.NodeName == serverA.Spec.NodeName || probeB.Spec.NodeName == serverB.Spec.NodeName {
 		t.Fatal("cross-node placement was not achieved")
 	}
+	podIPs := func(pod corev1.Pod) []string {
+		var ips []string
+		for _, ip := range pod.Status.PodIPs {
+			ips = append(ips, ip.IP)
+		}
+		requireIPs("Pod "+pod.Name, ips)
+		return ips
+	}
+	for _, pod := range []corev1.Pod{serverA, serverB, probeA, probeB} {
+		podIPs(pod)
+	}
 	// A successful kubectl exec must report a marker from the remote shell.
 	// An exec error, missing Pod, or kubelet transport error cannot count as deny.
 	reaches := func(pod corev1.Pod, host string, port int32) (bool, error) {
 		probeCtx, done := context.WithTimeout(ctx, 15*time.Second)
 		defer done()
 		out, err := exec.CommandContext(probeCtx, "kubectl", "--kubeconfig", kubeconfig, "-n", ns, "exec", pod.Name, "--", "sh", "-c",
-			`if wget -q -T 2 -O - "http://$1:$2/" 2>/dev/null | grep -q d2k-ok; then echo D2K_REACHABLE; else echo D2K_BLOCKED; fi`, "probe", host, fmt.Sprint(port)).CombinedOutput()
+			`if wget -q -T 2 -O - "$1" 2>/dev/null | grep -q d2k-ok; then echo D2K_REACHABLE; else echo D2K_BLOCKED; fi`, "probe", "http://"+net.JoinHostPort(host, fmt.Sprint(port))+"/").CombinedOutput()
 		if err != nil {
 			return false, fmt.Errorf("exec failed: %w: %s", err, out)
 		}
@@ -211,8 +257,21 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 		expectPort(pod, target, 8080, want)
 	}
 
-	expect(probeA, serverA.Status.PodIP, true)
-	expect(probeB, serverB.Status.PodIP, true)
+	expectPod := func(from, to corev1.Pod, want bool) {
+		t.Helper()
+		for _, ip := range podIPs(to) {
+			expect(from, ip, want)
+		}
+	}
+	expectWorld := func(pod corev1.Pod, want bool) {
+		t.Helper()
+		for _, ip := range worldIPs {
+			expect(pod, ip, want)
+		}
+	}
+
+	expectPod(probeA, serverA, true)
+	expectPod(probeB, serverB, true)
 	expect(probeA, "server-a", true)
 	expect(probeB, "server-b", true)
 	expect(probeA, "web", true)
@@ -221,10 +280,10 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	expect(probeB, "web.compose-project-b."+ns+".svc.cluster.local", true)
 	expect(probeA, "web.compose-project-b."+ns+".svc.cluster.local", false)
 	expect(probeB, "web.compose-project-a."+ns+".svc.cluster.local", false)
-	expect(probeA, serverB.Status.PodIP, false)
-	expect(probeB, serverA.Status.PodIP, false)
-	expect(probeB, worldIP, true)
-	expect(probeA, worldIP, false)
+	expectPod(probeA, serverB, false)
+	expectPod(probeB, serverA, false)
+	expectWorld(probeB, true)
+	expectWorld(probeA, false)
 
 	// A published port is not a license for an unrelated network to use
 	// the Kubernetes Service or its NodePort as a cross-network bypass.
@@ -236,30 +295,46 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 		t.Fatal("expected an actual allocated NodePort for server-a")
 	}
 	nodePort := published.Spec.Ports[0].NodePort
-	hostIP := nodeIPs[serverA.Spec.NodeName]
-	if hostIP == "" {
-		t.Fatal("missing IPv4 address for publishing node")
-	}
-	// Establish the positive control from the independent Docker fixture.
-	// A negative Pod assertion cannot pass merely because the Service is down.
-	until := time.Now().Add(60 * time.Second)
-	for {
-		out, err := exec.CommandContext(ctx, "docker", "exec", "d2k-world", "wget", "-q", "-T", "2", "-O", "-", fmt.Sprintf("http://%s:%d/", hostIP, nodePort)).CombinedOutput()
-		if err == nil && strings.Contains(string(out), "d2k-ok") {
-			t.Logf("external fixture -> %s:%d reachable=true", hostIP, nodePort)
-			break
+	if dual {
+		// Exercise an operator-configured dual-stack publication without
+		// changing the daemon's default Service IP family policy.
+		uid, primaryIP := published.UID, published.Spec.ClusterIP
+		policy := corev1.IPFamilyPolicyRequireDualStack
+		published.Spec.IPFamilyPolicy = &policy
+		published, err = client.CoreV1().Services(ns).Update(ctx, published, metav1.UpdateOptions{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(until) {
-			t.Fatalf("published NodePort positive control unavailable: %v: %s", err, out)
+		if published.UID != uid || published.Spec.ClusterIP != primaryIP || published.Spec.Ports[0].NodePort != nodePort {
+			t.Fatal("dual-stack configuration replaced publication identity or port")
 		}
-		time.Sleep(time.Second)
 	}
-	expectPort(probeB, published.Spec.ClusterIP, published.Spec.Ports[0].Port, false)
+	requireIPs("published Service", published.Spec.ClusterIPs)
+	for _, ip := range published.Spec.ClusterIPs {
+		expectPort(probeA, ip, published.Spec.Ports[0].Port, true)
+		expectPort(probeB, ip, published.Spec.Ports[0].Port, false)
+	}
+	// Each negative NodePort assertion needs its own positive control:
+	// an unavailable address or family cannot count as isolation.
 	for _, node := range workers {
-		if nodeIPs[node] == "" {
-			t.Fatalf("missing IPv4 address for worker %s", node)
+		for _, hostIP := range nodeIPs[node] {
+			url := "http://" + net.JoinHostPort(hostIP, fmt.Sprint(nodePort)) + "/"
+			until := time.Now().Add(60 * time.Second)
+			for {
+				probeCtx, done := context.WithTimeout(ctx, 15*time.Second)
+				out, err := exec.CommandContext(probeCtx, "docker", "exec", "d2k-world", "wget", "-q", "-T", "2", "-O", "-", url).CombinedOutput()
+				done()
+				if err == nil && strings.Contains(string(out), "d2k-ok") {
+					t.Logf("external fixture -> %s reachable=true", url)
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatalf("published NodePort positive control unavailable at %s: %v: %s", url, err, out)
+				}
+				time.Sleep(time.Second)
+			}
+			expectPort(probeB, hostIP, nodePort, false)
 		}
-		expectPort(probeB, nodeIPs[node], nodePort, false)
 	}
 
 	if err := a.RemoveNetwork(ctx, "private-a"); err == nil {
@@ -268,20 +343,20 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	if err := a.ConnectNetwork(ctx, "public-b", "probe-a", true); err != nil {
 		t.Fatal(err)
 	}
-	expect(probeA, serverA.Status.PodIP, true)
-	expect(probeA, serverB.Status.PodIP, true)
-	expect(probeA, worldIP, true)
+	expectPod(probeA, serverA, true)
+	expectPod(probeA, serverB, true)
+	expectWorld(probeA, true)
 	if err := a.ConnectNetwork(ctx, "public-b", "probe-a", false); err != nil {
 		t.Fatal(err)
 	}
-	expect(probeA, serverB.Status.PodIP, false)
-	expect(probeA, worldIP, false)
+	expectPod(probeA, serverB, false)
+	expectWorld(probeA, false)
 	if err := a.ConnectNetwork(ctx, "private-a", "probe-a", false); err != nil {
 		t.Fatal(err)
 	}
-	expect(probeA, serverA.Status.PodIP, false)
-	expect(probeB, serverB.Status.PodIP, true)
-	expect(probeB, worldIP, true)
+	expectPod(probeA, serverA, false)
+	expectPod(probeB, serverB, true)
+	expectWorld(probeB, true)
 	unchanged, err := client.CoreV1().Pods(ns).Get(ctx, probeA.Name, metav1.GetOptions{})
 	if err != nil || unchanged.UID != probeA.UID {
 		t.Fatalf("membership updates replaced direct Pod: %v", err)

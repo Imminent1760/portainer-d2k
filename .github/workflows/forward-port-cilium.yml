@@ -61,6 +61,11 @@ jobs:
           done
           docker run -d --name d2k-world --network kind busybox:1.37.0 sh -c 'mkdir -p /www; echo d2k-ok >/www/index.html; exec httpd -f -p 8080 -h /www'
           echo "D2K_TEST_WORLD_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' d2k-world)" >> "$GITHUB_ENV"
+          if [[ "${{ matrix.family }}" == dual ]]; then
+            world_ipv6=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").GlobalIPv6Address}}' d2k-world)
+            test -n "$world_ipv6"
+            echo "D2K_TEST_WORLD_IPV6=$world_ipv6" >> "$GITHUB_ENV"
+          fi
       - name: Install and verify actual namespace-scoped permissions
         env:
           D2K_DISPOSABLE_KIND: "1"
@@ -73,9 +78,9 @@ jobs:
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveMigrationWithServiceAccountAndInterruption$' -v -count=1 -timeout 7m
       - name: Positive and negative live connectivity tests
-        if: matrix.family == 'ipv4'
         env:
           D2K_LIVE_CILIUM: "1"
+          D2K_E2E_IP_FAMILY: ${{ matrix.family }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export KUBECONFIG="$HOME/.kube/config"
