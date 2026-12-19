@@ -2,12 +2,18 @@ name: Forward-port real Kubernetes acceptance
 on:
   push:
     branches:
+      - develop
       - feature/healthchecks-1.3.1
       - integration/1.3.1
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Keep a running qualification and only the newest pending revision per ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   controller-rollout:

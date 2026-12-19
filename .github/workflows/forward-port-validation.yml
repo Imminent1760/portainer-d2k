@@ -1,7 +1,8 @@
-name: Forward-port validation (temporary)
+name: Forward-port validation
 on:
   push:
     branches:
+      - develop
       - feature/network-isolation-1.3.1
       - feature/healthchecks-1.3.1
       - integration/1.3.1
@@ -9,6 +10,11 @@ on:
 
 permissions:
   contents: read
+
+# Keep a running qualification and only the newest pending revision per ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   source:

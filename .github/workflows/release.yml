@@ -40,10 +40,17 @@ jobs:
             echo "::error::Invalid version"
             exit 1
           fi
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
-          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)' <<<"$refs" >/dev/null
+          VERSION=${TAG#v}
+          # Both Git tag spellings address the same registry version.
+          for candidate in "$VERSION" "v$VERSION"; do
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$candidate")
+            jq -e --arg ref "refs/tags/$candidate" 'all(.[]; .ref != $ref)' <<<"$refs" >/dev/null || {
+              echo "::error::Release version already has Git tag $candidate"
+              exit 1
+            }
+          done
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Require all acceptance gates at the exact release SHA
         env:
@@ -130,8 +137,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
-          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)' <<<"$refs" >/dev/null
+          for candidate in "$VERSION" "v$VERSION"; do
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$candidate")
+            jq -e --arg ref "refs/tags/$candidate" 'all(.[]; .ref != $ref)' <<<"$refs" >/dev/null
+          done
           jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$TAG" \
             --arg version "$VERSION" --arg source "$GITHUB_SHA" --arg image "$IMAGE" --arg digest "$DIGEST" \
             '{schema:1,repository:$repository,tag:$tag,version:$version,source_sha:$source,image:$image,digest:$digest}' \
