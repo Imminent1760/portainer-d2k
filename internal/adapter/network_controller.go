@@ -422,6 +422,9 @@ func (a *KubernetesDockerAdapter) removeIsolatedNetwork(ctx context.Context, ref
 			return err
 		}
 		for _, d := range deps.Items {
+			if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+				continue
+			}
 			names, err := strictIsolationMembership(d)
 			if err != nil {
 				return err

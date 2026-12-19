@@ -51,6 +51,12 @@ connect "$NS" 2376 26784 "$certs"
 [[ "$(k get namespace "$NS" -o jsonpath='{.metadata.annotations.d2k\.portainer\.io/network-isolation-mode}')" == v2 ]]
 dk network create --internal isolated-a
 dk network create isolated-b
+dk network create unused-network
+dk network rm unused-network
+if dk network inspect unused-network >/dev/null 2>&1; then
+  echo "FAIL removed network remains visible" >&2
+  exit 1
+fi
 dk create --name target-a --restart always --network isolated-a busybox:1.37.0 sh -c 'mkdir -p /www; echo d2k-ok >/www/index.html; exec httpd -f -p 8080 -h /www'
 dk create --name probe-b --restart always --network isolated-b busybox:1.37.0 sleep 3600
 workers=$(k get nodes -o json | jq -er '[.items[] | select(.metadata.labels["node-role.kubernetes.io/control-plane"] == null) | .metadata.name] | sort | if length >= 2 then .[0:2][] else empty end')
@@ -59,6 +65,11 @@ mapfile -t nodes <<<"$workers"
 k -n "$NS" patch deployment target-a --type=merge -p "$(jq -n --arg node "${nodes[0]}" '{spec:{template:{spec:{nodeSelector:{"kubernetes.io/hostname":$node}}}}}')"
 k -n "$NS" patch deployment probe-b --type=merge -p "$(jq -n --arg node "${nodes[1]}" '{spec:{template:{spec:{nodeSelector:{"kubernetes.io/hostname":$node}}}}}')"
 dk start target-a probe-b
+if dk network rm isolated-a; then
+  echo "FAIL removed network with attached workload" >&2
+  exit 1
+fi
+dk network inspect isolated-a >/dev/null
 k -n "$NS" rollout status deployment/target-a --timeout=180s
 k -n "$NS" rollout status deployment/probe-b --timeout=180s
 target=$(k -n "$NS" get pods -l app=target-a -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name] | if length == 1 then .[0] else empty end')

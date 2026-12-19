@@ -31,6 +31,10 @@ jobs:
             gofmt -d $unformatted
             exit 1
           fi
+      - name: Acceptance harness syntax
+        run: |
+          find test/e2e .github/ci -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
+          python3 -m compileall -q test/e2e .github/ci
       - name: Strict module and API generation checks
         run: |
           go mod tidy

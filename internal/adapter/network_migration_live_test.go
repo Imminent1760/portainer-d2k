@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 
 	d2ktypes "github.com/portainer/d2k/internal/types"
 )
@@ -94,7 +96,8 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: legacyNetworkStateName(id), Namespace: ns, Labels: map[string]string{legacyNetworkStateLabel: "true", d2ktypes.LabelManagedBy: d2ktypes.LabelManagedByValue}},
 		Data:       map[string]string{"name": network, "id": id, "driver": "bridge", "internal": "true", "attachable": "true", "labels": "{}"},
 	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+	legacyRecord, err := admin.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	labels := map[string]string{"app": workload, d2ktypes.LabelManagedBy: d2ktypes.LabelManagedByValue, d2ktypes.LabelWorkloadName: workload}
@@ -142,7 +145,8 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 			Ports:    []corev1.ServicePort{{Port: 8080, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt(8080)}},
 		},
 	}
-	if _, err := admin.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+	legacyService, err := admin.CoreV1().Services(ns).Create(ctx, svc, metav1.CreateOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	projectService := &corev1.Service{
@@ -153,7 +157,8 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		},
 		Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{d2ktypes.LabelComposeProject: project}, PublishNotReadyAddresses: true},
 	}
-	if _, err := admin.CoreV1().Services(ns).Create(ctx, projectService, metav1.CreateOptions{}); err != nil {
+	legacyProjectService, err := admin.CoreV1().Services(ns).Create(ctx, projectService, metav1.CreateOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	legacyPolicy := &networkingv1.NetworkPolicy{
@@ -189,6 +194,10 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 	}
 	if err := a.ApplyLegacyNetworkIsolation(ctx, initial.Digest); err == nil {
 		t.Fatal("stale preview accepted")
+	}
+	legacyNamespace, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
 	confirmed, err := a.PlanLegacyNetworkIsolation(ctx)
 	if err != nil {
@@ -252,4 +261,110 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		t.Fatal("offline migration preview accepted active controller")
 	}
 	t.Log("actual ServiceAccount admission, stale digest rejection, interrupted write recovery, legacy policy refusal and Lease exclusion passed")
+
+	// Exercise the documented manual rollback with an explicitly disposable
+	// stopped fixture. This is not automatic production rollback.
+	active.StopNetworkIsolation()
+	flat := NewWithClient(client, ns)
+	if err := flat.ValidateNetworkIsolationMode(ctx); err == nil {
+		t.Fatal("stopped isolated namespace silently fell back to flat mode")
+	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := depAPI.Get(ctx, workload, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.UID != created.UID || current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
+			return fmt.Errorf("rollback workload identity or stopped state changed")
+		}
+		current.Labels = created.Labels
+		current.Annotations = created.Annotations
+		current.Spec = *created.Spec.DeepCopy()
+		_, err = depAPI.Update(ctx, current, metav1.UpdateOptions{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitObserved()
+	restoreService := func(backup *corev1.Service) {
+		t.Helper()
+		api := admin.CoreV1().Services(ns)
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current, err := api.Get(ctx, backup.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != backup.UID {
+				return fmt.Errorf("rollback Service %q identity changed", backup.Name)
+			}
+			current.Labels = backup.Labels
+			current.Annotations = backup.Annotations
+			current.OwnerReferences = backup.OwnerReferences
+			current.Spec = *backup.Spec.DeepCopy()
+			_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := api.Get(ctx, backup.Name, metav1.GetOptions{})
+		if err != nil || current.UID != backup.UID || !reflect.DeepEqual(current.Spec, backup.Spec) ||
+			!reflect.DeepEqual(current.Labels, backup.Labels) || !reflect.DeepEqual(current.Annotations, backup.Annotations) ||
+			!reflect.DeepEqual(current.OwnerReferences, backup.OwnerReferences) {
+			t.Fatalf("Service %q rollback did not restore identity and metadata: %v", backup.Name, err)
+		}
+	}
+	restoreService(legacyService)
+	restoreService(legacyProjectService)
+	// Remove only the exact v2 policies created for this fixture. Keep the
+	// old state record and restore the old policy before clearing the marker.
+	policyAPI := admin.NetworkingV1().NetworkPolicies(ns)
+	policies, err := policyAPI.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, policy := range policies.Items {
+		if !ownedIsolationPolicy(&policy) {
+			continue
+		}
+		if err := policyAPI.Delete(ctx, policy.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &policy.UID, ResourceVersion: &policy.ResourceVersion}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := policyAPI.Create(ctx, &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: legacyPolicy.Name, Namespace: ns},
+		Spec:       *legacyPolicy.Spec.DeepCopy(),
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.UID != legacyNamespace.UID || current.Annotations[isolationModeAnnotation] != isolationModeValue {
+			return fmt.Errorf("rollback namespace identity or mode changed")
+		}
+		delete(current.Annotations, networkAnnotation(network))
+		delete(current.Annotations, isolationModeAnnotation)
+		if !reflect.DeepEqual(current.Annotations, legacyNamespace.Annotations) {
+			return fmt.Errorf("unexpected namespace metadata change during rollback")
+		}
+		_, err = admin.CoreV1().Namespaces().Update(ctx, current, metav1.UpdateOptions{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, err := depAPI.Get(ctx, workload, metav1.GetOptions{})
+	if err != nil || rolledBack.UID != created.UID || !reflect.DeepEqual(rolledBack.Spec, created.Spec) ||
+		!reflect.DeepEqual(rolledBack.Labels, created.Labels) || !reflect.DeepEqual(rolledBack.Annotations, created.Annotations) {
+		t.Fatalf("workload rollback did not restore stopped state and metadata: %v", err)
+	}
+	record, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, metav1.GetOptions{})
+	if err != nil || record.UID != legacyRecord.UID || !reflect.DeepEqual(record.Data, legacyRecord.Data) {
+		t.Fatalf("legacy network record changed during rollback: %v", err)
+	}
+	if err := flat.ValidateNetworkIsolationMode(ctx); err == nil || !strings.Contains(err.Error(), "legacy network-isolation state remains") {
+		t.Fatalf("legacy rollback state must still prevent flat startup: %v", err)
+	}
+	t.Log("stopped fixture rollback restored original workload, allocated Service identities and selectors, legacy state and policy")
 }
