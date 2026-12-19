@@ -118,6 +118,7 @@ rejections() {
 }
 # Confirm rejection of the old credential with the new server CA, bracketed
 # by successful fresh TLS handshakes to the same Pod and process.
+rejected=0
 for attempt in 1 2 3; do
   eventually_ping "$next" "$next"
   before=$(rejections)
@@ -139,9 +140,45 @@ for attempt in 1 2 3; do
   fi
   if (( after > before )); then
     echo "PASS rotated projection accepted; server logged old client CA rejection; unchanged daemon process"
-    exit 0
+    rejected=1
+    break
   fi
   echo "No server CA rejection evidence on attempt $attempt" >&2
 done
-echo "FAIL unable to bracket old-client rejection with positive controls" >&2
-exit 1
+if [[ "$rejected" != 1 ]]; then
+  echo "FAIL unable to bracket old-client rejection with positive controls" >&2
+  exit 1
+fi
+
+# Require actual projection, readiness withdrawal and server-side handshake
+# evidence on the original Pod. An unrelated tunnel failure cannot pass.
+invalid_projection() {
+  local patch=$1 expected=$2 deadline before after
+  before=$(k -n "$ns" logs "$pod" | awk -v needle="$expected" 'index($0,"TLS handshake error") && index($0,needle) {n++} END {print n+0}')
+  k -n "$ns" patch secret d2k-tls --type=merge -p "$patch" >/dev/null
+  deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    [[ "$(identity)" == "$original" ]] || return 1
+    ensure_forward || return 1
+    if ping "$next" "$next" >"$WORKDIR/invalid.out" 2>"$WORKDIR/invalid.err"; then
+      sleep 2
+      continue
+    fi
+    after=$(k -n "$ns" logs "$pod" | awk -v needle="$expected" 'index($0,"TLS handshake error") && index($0,needle) {n++} END {print n+0}')
+    if (( after > before )) && [[ "$(k -n "$ns" get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == False ]]; then
+      break
+    fi
+    sleep 2
+  done
+  if (( SECONDS >= deadline )); then
+    echo "FAIL invalid projection did not withdraw readiness and reject a new handshake: $expected" >&2
+    return 1
+  fi
+  k -n "$ns" create secret generic d2k-tls --from-file="$WORKDIR/rotated/server" --dry-run=client -o yaml | k apply -f - >/dev/null
+  eventually_ping "$next" "$next"
+  k -n "$ns" wait pod/"$pod" --for=condition=Ready --timeout=90s >/dev/null
+  [[ "$(identity)" == "$original" ]] || return 1
+  echo "PASS invalid projection rejected with $expected; recovered readiness and authentication on original process"
+}
+invalid_projection '{"data":{"ca.crt":"aW52YWxpZC1jYQ=="}}' 'load client CA: no certificates'
+invalid_projection '{"data":{"tls.key":null}}' 'read TLS material:'

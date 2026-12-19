@@ -7,6 +7,7 @@ if [[ "${D2K_DISPOSABLE_KIND:-}" != 1 || "${CLUSTER:-}" != d2k-cilium ]]; then
 fi
 umask 077
 . "$(dirname "$0")/upgrade-lib.sh"
+trap 'status=$?; cleanup || true; exit "$status"' EXIT
 ns=e2e-api-ingress
 clientns=e2e-api-clients
 image working-tree api-ingress
@@ -18,14 +19,22 @@ namespaces+=("$clientns")
 k create namespace "$clientns"
 k label namespace "$clientns" d2k.portainer.io/api-client=true
 k -n "$clientns" create secret generic client --from-file="$certs"
+# Exercise both same-node and cross-node sources in the three-node fixture.
+daemon_node=$(k -n "$ns" get pod -l app=d2k -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.nodeName] | if length == 1 then .[0] else empty end')
+other_node=$(k get nodes -o json | jq -er --arg node "$daemon_node" '[.items[] | select(.metadata.name != $node and .metadata.labels["node-role.kubernetes.io/control-plane"] == null and any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name][0]')
 for pod in approved unapproved; do
+  node=$daemon_node
+  if [[ "$pod" == unapproved ]]; then node=$other_node; fi
   k -n "$clientns" run "$pod" --image=curlimages/curl:8.12.1 --restart=Never --dry-run=client -o json --command -- sleep 1800 |
-    jq '.spec.volumes = [{"name":"tls","secret":{"secretName":"client"}}] |
+    jq --arg node "$node" '.spec.nodeSelector = {"kubernetes.io/hostname":$node} |
+        .spec.volumes = [{"name":"tls","secret":{"secretName":"client"}}] |
         .spec.containers[0].volumeMounts = [{"name":"tls","mountPath":"/tls","readOnly":true}]' |
-    k apply -f -
+    k -n "$clientns" apply -f -
 done
 k -n "$clientns" label pod approved d2k.portainer.io/api-client=true
 k -n "$clientns" wait pod/approved pod/unapproved --for=condition=Ready --timeout=180s
+[[ "$(k -n "$clientns" get pod approved -o jsonpath='{.spec.nodeName}')" == "$daemon_node" ]]
+[[ "$(k -n "$clientns" get pod unapproved -o jsonpath='{.spec.nodeName}')" == "$other_node" ]]
 
 ping() {
   local pod=$1

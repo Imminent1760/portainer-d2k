@@ -188,6 +188,7 @@ spec:
   # Managed mutations assume a single active daemon; do not overlap rollouts.
   strategy:
     type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: d2k

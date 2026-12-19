@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"testing"
@@ -344,5 +345,58 @@ func TestTLSReadinessTracksInvalidMaterial(t *testing.T) {
 	}
 	if err := ready(); err != nil {
 		t.Fatalf("readiness did not recover: %v", err)
+	}
+}
+
+func TestTLSRotationRequiresNewHandshakeButDoesNotRevokeEstablishedConnection(t *testing.T) {
+	dir, rotated := newPKI(t), newPKI(t)
+	srv := startMTLS(t, dir)
+	old := client(t, dir, dir)
+	defer old.CloseIdleConnections()
+	request := func(expectReuse bool) {
+		t.Helper()
+		var conn net.Conn
+		var reused bool
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				conn, reused = info.Conn, info.Reused
+			},
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := old.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(body) != "OK" || conn == nil || reused != expectReuse {
+			t.Fatalf("response %q, error %v, reused %v; want OK and reused %v", body, err, reused, expectReuse)
+		}
+	}
+	request(false)
+	for _, f := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		data, err := os.ReadFile(filepath.Join(rotated, "server", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "server", f), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := client(t, rotated, rotated)
+	defer fresh.CloseIdleConnections()
+	resp, err := fresh.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("rotated credentials: %v", err)
+	}
+	_ = resp.Body.Close()
+	request(true)
+	old.CloseIdleConnections()
+	if resp, err := old.Get(srv.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("old credentials opened a new TLS connection after rotation")
 	}
 }
