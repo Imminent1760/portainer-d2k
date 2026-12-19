@@ -203,11 +203,7 @@ func TestInspectNetworkDetailListsRunningContainers(t *testing.T) {
 	if len(containers) != 1 {
 		t.Fatalf("Containers = %#v, want exactly the running container", containers)
 	}
-	webID, err := a.resolveDeploymentName(ctx, "web")
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := a.client.AppsV1().Deployments(testNamespace).Get(ctx, webID, metav1GetOptions())
+	d, err := a.readContainerDeployment(ctx, "web")
 	if err != nil {
 		t.Fatal(err)
 	}
