@@ -2557,10 +2557,11 @@ func (a *KubernetesDockerAdapter) resolveSwarmService(ctx context.Context, id st
 		if d.UID == "" || d.DeletionTimestamp != nil || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
 			continue
 		}
-		serviceID, uidID := serviceSwarmID(*d), swarmID(string(d.UID))
-		if id == d.Name || id == serviceID || id == uidID {
+		serviceID, uidID := strings.ToUpper(serviceSwarmID(*d)), swarmID(string(d.UID))
+		refID := strings.ToUpper(id)
+		if id == d.Name || refID == serviceID || refID == uidID {
 			exact = append(exact, d)
-		} else if len(id) >= 4 && (strings.HasPrefix(serviceID, id) || strings.HasPrefix(uidID, id)) {
+		} else if len(id) >= 4 && (strings.HasPrefix(serviceID, refID) || strings.HasPrefix(uidID, refID)) {
 			prefix = append(prefix, d)
 		}
 	}
