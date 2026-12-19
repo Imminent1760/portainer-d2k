@@ -4,7 +4,9 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"reflect"
@@ -137,6 +139,18 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		t.Fatal("stopped Deployment did not converge")
 	}
 	waitObserved()
+	// Snapshot only after the native Deployment controller has observed the
+	// original revision. It owns the revision annotation, not the operator.
+	const revisionAnnotation = "deployment.kubernetes.io/revision"
+	backup, err := depAPI.Get(ctx, workload, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backup.UID != created.UID {
+		t.Fatal("original Deployment changed before the backup")
+	}
+	backupAnnotations := maps.Clone(backup.Annotations)
+	delete(backupAnnotations, revisionAnnotation)
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: workload, Namespace: ns, Labels: map[string]string{d2ktypes.LabelManagedBy: d2ktypes.LabelManagedByValue, d2ktypes.LabelWorkloadName: workload}},
 		Spec: corev1.ServiceSpec{
@@ -277,9 +291,13 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		if current.UID != created.UID || current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
 			return fmt.Errorf("rollback workload identity or stopped state changed")
 		}
-		current.Labels = created.Labels
-		current.Annotations = created.Annotations
-		current.Spec = *created.Spec.DeepCopy()
+		current.Labels = maps.Clone(backup.Labels)
+		annotations := maps.Clone(backupAnnotations)
+		if revision, ok := current.Annotations[revisionAnnotation]; ok {
+			annotations[revisionAnnotation] = revision
+		}
+		current.Annotations = annotations
+		current.Spec = *backup.Spec.DeepCopy()
 		_, err = depAPI.Update(ctx, current, metav1.UpdateOptions{})
 		return err
 	}); err != nil {
@@ -355,9 +373,38 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	rolledBack, err := depAPI.Get(ctx, workload, metav1.GetOptions{})
-	if err != nil || rolledBack.UID != created.UID || !reflect.DeepEqual(rolledBack.Spec, created.Spec) ||
-		!reflect.DeepEqual(rolledBack.Labels, created.Labels) || !reflect.DeepEqual(rolledBack.Annotations, created.Annotations) {
-		t.Fatalf("workload rollback did not restore stopped state and metadata: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBack.UID != backup.UID || rolledBack.Status.ObservedGeneration != rolledBack.Generation || rolledBack.Status.Replicas != 0 {
+		t.Fatalf("rollback did not retain the original stopped Deployment: UID %s, generation %d/%d, replicas %d",
+			rolledBack.UID, rolledBack.Status.ObservedGeneration, rolledBack.Generation, rolledBack.Status.Replicas)
+	}
+	if !reflect.DeepEqual(rolledBack.Spec, backup.Spec) {
+		want, _ := json.Marshal(backup.Spec)
+		got, _ := json.Marshal(rolledBack.Spec)
+		t.Fatalf("rollback Deployment spec mismatch: want %s, got %s", want, got)
+	}
+	if !maps.Equal(rolledBack.Labels, backup.Labels) {
+		t.Fatalf("rollback Deployment labels mismatch: want %v, got %v", backup.Labels, rolledBack.Labels)
+	}
+	actualAnnotations := maps.Clone(rolledBack.Annotations)
+	delete(actualAnnotations, revisionAnnotation)
+	if !maps.Equal(actualAnnotations, backupAnnotations) {
+		t.Fatalf("rollback Deployment annotations mismatch: want %v, got %v", backupAnnotations, actualAnnotations)
+	}
+	policies, err = policyAPI.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, policy := range policies.Items {
+		if ownedIsolationPolicy(&policy) {
+			t.Fatalf("rollback left active v2 policy %q", policy.Name)
+		}
+	}
+	restoredPolicy, err := policyAPI.Get(ctx, legacyPolicy.Name, metav1.GetOptions{})
+	if err != nil || !reflect.DeepEqual(restoredPolicy.Spec, legacyPolicy.Spec) {
+		t.Fatalf("rollback did not restore original policy spec: %v", err)
 	}
 	record, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, metav1.GetOptions{})
 	if err != nil || record.UID != legacyRecord.UID || !reflect.DeepEqual(record.Data, legacyRecord.Data) {
