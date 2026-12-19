@@ -9,7 +9,7 @@ umask 077
 . "$(dirname "$0")/upgrade-lib.sh"
 NS=e2e-health-daemon
 diagnostics() {
-  local status=$?
+  local status=${1:-$?}
   if (( status != 0 )); then
     k -n "$NS" get pods,deploy,lease,endpointslices -o wide >&2 || true
     k -n "$NS" logs deployment/d2k --tail=100 >&2 || true
@@ -131,3 +131,71 @@ wait_endpoint 0
 [[ "$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')" == "$uid" ]]
 echo "PASS restored permissions and controller recovered unhealthy readiness without replacing restart-none task"
 
+# Partition only the daemon Pod's connection to the Kubernetes API, not the
+# workload or the test operator. The sandbox survives container restarts.
+k -n "$NS" exec "$pod" -c probe -- touch /tmp/ready
+wait_endpoint 1
+daemon=$(k -n "$NS" get pods -l d2k.portainer.io/component=daemon -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and any(.status.containerStatuses[]?; .name == "d2k" and .ready == true))] | if length == 1 then .[0] else empty end')
+daemon_name=$(jq -er '.metadata.name' <<<"$daemon")
+daemon_node=$(jq -er '.spec.nodeName' <<<"$daemon")
+daemon_id=$(jq -er '.status.containerStatuses[] | select(.name == "d2k" and .state.running != null) | .containerID' <<<"$daemon")
+node_exec() {
+  env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker exec "$daemon_node" "$@"
+}
+sandbox=$(node_exec crictl pods -o json | jq -er --arg ns "$NS" --arg name "$daemon_name" '[.items[] | select(.metadata.namespace == $ns and .metadata.name == $name and .state == "SANDBOX_READY") | .id] | if length == 1 then .[0] else empty end')
+sandbox_pid=$(node_exec crictl inspectp "$sandbox" | jq -er '.info.pid | select(. > 0)')
+sandbox_net=$(node_exec readlink "/proc/$sandbox_pid/ns/net")
+api_ip=$(k -n default get svc kubernetes -o jsonpath='{.spec.clusterIP}')
+api_port=$(k -n default get svc kubernetes -o jsonpath='{.spec.ports[0].port}')
+rule=(-d "$api_ip" -p tcp --dport "$api_port" -m comment --comment d2k-health-api-partition -j REJECT --reject-with tcp-reset)
+partitioned=false
+log_pid=
+partition_cleanup() {
+  if [[ -n "$log_pid" ]]; then
+    kill "$log_pid" 2>/dev/null || true
+    wait "$log_pid" 2>/dev/null || true
+    log_pid=
+  fi
+  if [[ "$partitioned" == true ]]; then
+    if [[ "$(node_exec readlink "/proc/$sandbox_pid/ns/net" 2>/dev/null || true)" == "$sandbox_net" ]]; then
+      node_exec nsenter -t "$sandbox_pid" -n iptables -D OUTPUT "${rule[@]}"
+    fi
+  fi
+}
+trap 'status=$?; partition_cleanup || true; diagnostics "$status"' EXIT
+api_reachable() {
+  node_exec nsenter -t "$sandbox_pid" -n timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$api_ip" "$api_port"
+}
+api_reachable
+k -n "$NS" logs -f "$daemon_name" -c d2k >"$WORKDIR/partition-daemon.log" 2>&1 &
+log_pid=$!
+node_exec nsenter -t "$sandbox_pid" -n iptables -I OUTPUT 1 "${rule[@]}"
+partitioned=true
+node_exec nsenter -t "$sandbox_pid" -n iptables -C OUTPUT "${rule[@]}"
+if api_reachable; then echo "FAIL API partition did not block the daemon network namespace" >&2; exit 1; fi
+k -n "$NS" exec "$pod" -c probe -- rm /tmp/ready
+deadline=$((SECONDS + 90))
+withdrawn=false
+while (( SECONDS < deadline )); do
+  original=$(k -n "$NS" get pod "$daemon_name" -o json | jq -er --arg id "$daemon_id" '[.status.containerStatuses[]? | select(.containerID == $id and .state.running != null)] | length')
+  ready=$(k -n "$NS" get endpointslices -l kubernetes.io/service-name=d2k -o json | jq -er '[.items[].endpoints[] | select(.conditions.ready == true)] | length')
+  if [[ "$original" == 0 && "$ready" == 0 ]] && grep -Fq 'Swarm health controller lost leadership; withdrawing API' "$WORKDIR/partition-daemon.log"; then
+    withdrawn=true
+    break
+  fi
+  sleep 1
+done
+[[ "$withdrawn" == true ]] || { cat "$WORKDIR/partition-daemon.log" >&2; echo "FAIL partition did not prove original process withdrawal" >&2; exit 1; }
+echo "OBSERVED workload ready endpoints during API partition: $(endpoint) (not a fail-closed guarantee)"
+[[ "$(node_exec readlink "/proc/$sandbox_pid/ns/net")" == "$sandbox_net" ]]
+node_exec nsenter -t "$sandbox_pid" -n iptables -D OUTPUT "${rule[@]}"
+partitioned=false
+api_reachable
+partition_cleanup
+trap diagnostics EXIT
+k -n "$NS" rollout restart deployment/d2k
+k -n "$NS" rollout status deployment/d2k --timeout=240s
+connect "$NS" 2376 26785 "$certs"
+wait_endpoint 0
+[[ "$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')" == "$uid" ]]
+echo "PASS real API partition withdrew daemon and recovery restored unhealthy readiness on the original task"
