@@ -1168,37 +1168,54 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 // SwarmDeleteService removes the Deployment and any associated k8s Service.
 func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id string) error {
 	defer a.lockIsolation()()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	d, err := a.resolveSwarmService(ctx, id)
+	if err != nil {
+		return err
+	}
+	return a.deleteSwarmService(ctx, d)
+}
+
+func (a *KubernetesDockerAdapter) deleteSwarmService(ctx context.Context, d *appsv1.Deployment) error {
+	if d.UID == "" || d.DeletionTimestamp != nil || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		return errdefs.Conflict(fmt.Errorf("service identity changed before removal"))
+	}
+	pods, err := a.lifecyclePods(ctx, d)
+	if err != nil {
+		return err
+	}
+	svcs, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue + "," +
+			types.LabelSwarmService + "=" + d.Name,
+	})
 	if err != nil {
 		return err
 	}
 	if err := a.revokeIsolationMembership(ctx, *d, nil); err != nil {
 		return err
 	}
-	// Delete only the observed service revision while leadership is current.
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
 	}
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
+	if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{PropagationPolicy: ptr(metav1.DeletePropagationForeground), Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
 		return err
 	}
-	// Delete the DNS and LB Services, which carry this service's label.
-	// Their names cannot be derived from the Deployment name reliably.
-	svcs, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue + "," +
-			types.LabelSwarmService + "=" + d.Name,
-	})
-	if err == nil {
-		for _, s := range svcs.Items {
-			if !serviceBoundToDeployment(&s, d) {
-				continue
-			}
-			if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
-				return err
-			}
+	for _, s := range svcs.Items {
+		if !serviceBoundToDeployment(&s, d) {
+			continue
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		if err := a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+			return err
 		}
 	}
-	return a.reconcileIsolationLocked(ctx)
+	if err := a.reconcileIsolationLocked(ctx); err != nil {
+		return err
+	}
+	return a.killPods(ctx, d, pods.Items)
 }
 
 // SwarmServiceLogs fans out to all Pods for a service and multiplexes their log
@@ -1561,6 +1578,8 @@ func (a *KubernetesDockerAdapter) SwarmInspectTask(ctx context.Context, id strin
 
 // SwarmCreateSecret creates a Kubernetes Secret tagged for d2k.
 func (a *KubernetesDockerAdapter) SwarmCreateSecret(ctx context.Context, body io.Reader) (map[string]any, error) {
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	var req struct {
 		Name   string            `json:"Name"`
 		Labels map[string]string `json:"Labels"`
@@ -1690,6 +1709,8 @@ func (a *KubernetesDockerAdapter) SwarmDeleteSecret(ctx context.Context, id stri
 
 // SwarmCreateConfig creates a Kubernetes ConfigMap tagged for d2k.
 func (a *KubernetesDockerAdapter) SwarmCreateConfig(ctx context.Context, body io.Reader) (map[string]any, error) {
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	var req struct {
 		Name   string            `json:"Name"`
 		Labels map[string]string `json:"Labels"`
@@ -1842,65 +1863,12 @@ func (a *KubernetesDockerAdapter) SwarmListStacks(ctx context.Context) ([]map[st
 // SwarmDeleteStack removes all services (Deployments + k8s Services) belonging
 // to a stack, plus any secrets and configs labelled with that stack name.
 func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackName string) error {
-	// Delete Deployments.
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmStack + "=" + stackName,
-	})
-	if err != nil {
-		return fmt.Errorf("unable to list deployments for stack %q: %w", stackName, err)
+	if stackName == "" {
+		return errdefs.InvalidParameter(fmt.Errorf("stack name is empty"))
 	}
-	for _, d := range deps.Items {
-		if a.isolation != nil {
-			if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
-				continue
-			}
-			if err := a.SwarmDeleteService(ctx, serviceSwarmID(d)); err != nil {
-				return err
-			}
-			continue
-		}
-		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{})
-		_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, serviceName(d.Name)+"-lb", metav1.DeleteOptions{})
-		// DNS service is registered under the bare name for stack services.
-		dnsName := d.Name
-		if idx := strings.LastIndex(d.Name, "-"); idx != -1 {
-			if bare := d.Name[idx+1:]; bare != "" {
-				dnsName = bare
-			}
-		}
-		_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, dnsName, metav1.DeleteOptions{})
+	if err := a.removeStackWorkloads(ctx, stackName); err != nil {
+		return err
 	}
-
-	// Delete Secrets labelled with this stack.
-	secrets, _ := a.client.CoreV1().Secrets(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmStack + "=" + stackName,
-	})
-	if secrets != nil {
-		for _, s := range secrets.Items {
-			if !swarmUserObject(s.ObjectMeta) {
-				continue
-			}
-			if err := a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
-				return err
-			}
-		}
-	}
-
-	// Delete ConfigMaps labelled with this stack.
-	cms, _ := a.client.CoreV1().ConfigMaps(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmStack + "=" + stackName,
-	})
-	if cms != nil {
-		for _, c := range cms.Items {
-			if !swarmUserObject(c.ObjectMeta) {
-				continue
-			}
-			if err := a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
-				return err
-			}
-		}
-	}
-
 	// Delete the networks belonging to this stack.
 	// Stack networks follow the "<stack>_<network>" naming convention.
 	// We match by the com.docker.compose.project label stored at create time.
@@ -1921,6 +1889,63 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 	return a.removeNetworks(ctx, func(r networkRecord) bool {
 		return r.Labels["com.docker.compose.project"] == stackName
 	})
+}
+
+
+func (a *KubernetesDockerAdapter) removeStackWorkloads(ctx context.Context, stackName string) error {
+	defer a.lockIsolation()()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
+	opts := metav1.ListOptions{LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue}
+	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, opts)
+	if err != nil {
+		return err
+	}
+	for _, d := range deps.Items {
+		if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[types.LabelSwarmStack] != stackName {
+			continue
+		}
+		if err := a.deleteSwarmService(ctx, &d); err != nil {
+			return err
+		}
+	}
+	secrets, err := a.client.CoreV1().Secrets(a.namespace).List(ctx, opts)
+	if err != nil {
+		return err
+	}
+	for _, s := range secrets.Items {
+		if !swarmUserObject(s.ObjectMeta) || s.Labels["com.docker.stack.namespace"] != stackName {
+			continue
+		}
+		if err := a.ensureResourceUnused(ctx, "secret", s.Name); err != nil {
+			return err
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		if err := a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+	}
+	configs, err := a.client.CoreV1().ConfigMaps(a.namespace).List(ctx, opts)
+	if err != nil {
+		return err
+	}
+	for _, c := range configs.Items {
+		if !swarmUserObject(c.ObjectMeta) || c.Labels["com.docker.stack.namespace"] != stackName {
+			continue
+		}
+		if err := a.ensureResourceUnused(ctx, "config", c.Name); err != nil {
+			return err
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		if err := a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}}); err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func kubeNodeToSwarm(n corev1.Node, apiServerHost string) map[string]any {

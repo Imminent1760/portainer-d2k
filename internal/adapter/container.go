@@ -859,6 +859,9 @@ func (a *KubernetesDockerAdapter) killPods(ctx context.Context, d *appsv1.Deploy
 			// Only shorten a Pod already being deleted; its ReplicaSet
 			// could otherwise replace it. Never delete a successor UID.
 			if p.DeletionTimestamp != nil && (p.DeletionGracePeriodSeconds == nil || *p.DeletionGracePeriodSeconds > grace) {
+				if err := a.checkIsolationLease(ctx); err != nil {
+					return err
+				}
 				if err := pods.Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !errors.IsNotFound(err) {
 					return err
 				}

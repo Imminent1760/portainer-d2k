@@ -516,3 +516,40 @@ func TestSwarmUpdateRejectsStaleVersion(t *testing.T) {
 		t.Fatalf("stale update modified deployment: %v", err)
 	}
 }
+
+func TestSwarmStackRemovalProtectsForeignWorkloadsAndReferences(t *testing.T) {
+	ctx := context.Background()
+	owned := deployment("app-web", "owned-uid", swarmManaged("app-web"))
+	owned.Labels[types.LabelSwarmStack] = "app"
+	foreign := deployment("native", "foreign-uid", map[string]string{types.LabelSwarmStack: "app"})
+	config := &corev1.ConfigMap{ObjectMeta: swarmObjectMeta("app-config", "config-uid", "app")}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "native", Namespace: testNamespace},
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: config.Name}},
+		}}}},
+	}
+	a, client := newTestAdapter(t, owned, foreign, config, pod, ownedSwarmServiceFixture("web", owned.Name, string(owned.UID)), service("d2k", map[string]string{"app": "d2k"}))
+	if err := a.SwarmDeleteStack(ctx, "app"); !errdefs.IsConflict(err) {
+		t.Fatalf("stack removal must protect referenced config: %v", err)
+	}
+	if _, err := client.AppsV1().Deployments(testNamespace).Get(ctx, foreign.Name, metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoreV1().Services(testNamespace).Get(ctx, "d2k", metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, config.Name, metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CoreV1().Pods(testNamespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SwarmDeleteStack(ctx, "app"); err != nil {
+		t.Fatal(err)
+	}
+	configs, err := client.CoreV1().ConfigMaps(testNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil || len(configs.Items) != 0 {
+		t.Fatalf("unused stack config was not removed: %v, %v", configs, err)
+	}
+}
