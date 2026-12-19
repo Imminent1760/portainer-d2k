@@ -32,6 +32,8 @@ const usage = `usage:
                                    or IP address clients use to reach d2k) and a client certificate
   d2k network migrate [--apply --confirm DIGEST]
                                    preview or apply stopped-workload network metadata migration
+  d2k service bind --service NAME --deployment NAME [--apply --confirm DIGEST]
+                                   preview or bind an explicitly reviewed legacy Service offline
   d2k sleep SECONDS                sleep for SECONDS; the image has no shell or coreutils, so this
                                    is what the preStop hook in deploy/kubernetes.yaml runs`
 
@@ -43,6 +45,10 @@ func main() {
 		}
 		if len(os.Args) > 2 && os.Args[1] == "network" && os.Args[2] == "migrate" {
 			networkMigrate(os.Args[3:])
+			return
+		}
+		if len(os.Args) > 2 && os.Args[1] == "service" && os.Args[2] == "bind" {
+			serviceBind(os.Args[3:])
 			return
 		}
 		if len(os.Args) > 2 && os.Args[1] == "sleep" {
@@ -278,5 +284,43 @@ func waitForTLSProjection(ctx context.Context, cfg server.Config) error {
 			return ctx.Err()
 		case <-ticker.C:
 		}
+	}
+}
+
+func serviceBind(args []string) {
+	fs := flag.NewFlagSet("service bind", flag.ExitOnError)
+	service := fs.String("service", "", "legacy Kubernetes Service name")
+	deployment := fs.String("deployment", "", "reviewed owning Deployment name")
+	apply := fs.Bool("apply", false, "apply the reviewed binding")
+	confirm := fs.String("confirm", "", "digest from read-only preview")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 || *service == "" || *deployment == "" || (*apply && *confirm == "") || (!*apply && *confirm != "") {
+		exitUsage()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	var cfg config.Config
+	if err := envconfig.Process(ctx, &cfg); err != nil {
+		log.Fatal().Err(err).Msg("Unable to parse configuration")
+	}
+	a, err := adapter.NewKubernetesDockerAdapter(&adapter.Options{Config: &cfg})
+	if err != nil {
+		log.Fatal().Err(err).Msg("Unable to create adapter")
+	}
+	if *apply {
+		if err := a.ApplyLegacyServiceBinding(ctx, *service, *deployment, *confirm); err != nil {
+			log.Fatal().Err(err).Msg("Legacy Service binding did not complete")
+		}
+		fmt.Println("Reviewed Service binding completed")
+		return
+	}
+	plan, err := a.PlanLegacyServiceBinding(ctx, *service, *deployment)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Legacy Service binding preflight failed")
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(plan); err != nil {
+		log.Fatal().Err(err).Msg("Unable to write Service binding plan")
 	}
 }

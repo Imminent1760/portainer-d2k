@@ -6,6 +6,8 @@ Enable `D2K_SWARM_MODE=true` and the same endpoint emulates a Docker Swarm clust
 
 d2k 1.3.2 serves Docker Engine API **1.44 to 1.52**, as Docker Engine 29 does: its routes are generated from Docker's 1.52 specification, and clients negotiate the version as they do with a Docker daemon. Upgrading from 1.2.x changes the defaults (mutual TLS, Docker host mode): see [Upgrading from d2k 1.2.x](#upgrading-from-d2k-12x).
 
+Before upgrading a flat-network installation with legacy label-only Services, follow [offline Service ownership binding](docs/legacy-service-binding.md). Existing ownerless Services are deliberately not adopted based solely on names or labels.
+
 ### Requirements
 
 - Kubernetes 1.30 or later, for the ValidatingAdmissionPolicy in `deploy/admission-policy.yaml` (see Networking).

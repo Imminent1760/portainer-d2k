@@ -49,6 +49,40 @@ echo "$FROM state:"
 dk ps -a --format '  {{.Names}} {{.Status}}'
 [ "$(echo "$ids_before" | wc -w)" -eq 5 ] || { echo "starting state incomplete"; exit 1; }
 
+echo "== bind the fixture's legacy Services offline"
+k -n "$NS" scale deploy/d2k --replicas=0 >/dev/null || exit 1
+k -n "$NS" wait --for=delete pod -l app=d2k --timeout=120s >/dev/null || exit 1
+# These Services were created by this test. Never infer adoption consent
+# from labels on a real cluster.
+umask 077
+k config view --raw --minify >"$WORKDIR/migration-kubeconfig" || exit 1
+(cd "$ROOT" && go build -o "$WORKDIR/d2k-migrate" ./cmd) || exit 1
+bind() {
+	D2K_NAMESPACE="$NS" D2K_KUBECONFIG="$WORKDIR/migration-kubeconfig" D2K_NETWORK_ISOLATION=false "$WORKDIR/d2k-migrate" service bind "$@"
+}
+legacy=$(k -n "$NS" get svc -l d2k.portainer.io/managed-by=d2k -o json | jq -er '[.items[] | select((.metadata.ownerReferences // []) | length == 0) | [.metadata.name, .spec.selector.app] | @tsv] | .[]') || exit 1
+while IFS=
+install "$ROOT/deploy/kubernetes.yaml" "$NS" upgrade false || { echo "upgrade failed"; exit 1; }
+check "the admin's certificates still work" connect "$NS" 2376 26771 "$WORKDIR/pki/client"
+check "d2k kept the admin's d2k-tls, created no d2k-client" bash -c "! kubectl --context $CONTEXT -n $NS get secret d2k-client"
+check "same containers (IDs unchanged)" bash -c "[ \"\$(docker ps -aq --no-trunc | sort)\" = \"$ids_before\" ]"
+check "nothing migrated (already recorded)" bash -c "! kubectl --context $CONTEXT -n $NS logs deploy/d2k | grep -q 'Recorded the Docker name'"
+check "running container running, port published" bash -c '[ "$(docker inspect -f {{.State.Status}} web)" = running ] && docker port web | grep -q 18980'
+check "network kept, container still on it" bash -c "docker network inspect frontnet -f '{{json .Containers}}' | grep -q web"
+check "stopped restart-always container exited, starts" bash -c '[ "$(docker inspect -f {{.State.Status}} always)" = exited ] && docker start always >/dev/null'
+check "run-once container exited 0, start -a reruns it" bash -c '[ "$(docker inspect -f {{.State.ExitCode}} once)" = 0 ] && docker start -a once | grep -q ran-once'
+check "volume data kept" bash -c '[ "$(docker exec proj-cache-1 redis-cli get k)" = kept ]'
+check "compose ls and ps" bash -c "docker compose ls | grep -q '^proj ' && [ \$(docker compose -p proj ps -q | wc -l) -eq 2 ]"
+check "compose up from the same file changes nothing" bash -c "before=\$(docker compose -p proj ps -q | sort); docker compose -p proj -f $WORKDIR/compose.yaml up -d --wait >/dev/null 2>&1; [ \"\$(docker compose -p proj ps -q | sort)\" = \"\$before\" ]"
+check "logs of a stopped container" bash -c "docker stop web >/dev/null && docker logs web 2>&1 | grep -qi nginx"
+check "compose down -v, rm, network rm" bash -c "docker compose -p proj -f $WORKDIR/compose.yaml down -v >/dev/null 2>&1 && docker rm -f web always once >/dev/null && docker network rm frontnet >/dev/null"
+result
+\t' read -r svc owner; do
+	plan=$(bind --service "$svc" --deployment "$owner") || exit 1
+	digest=$(jq -er .digest <<<"$plan") || exit 1
+	bind --service "$svc" --deployment "$owner" --apply --confirm "$digest" || exit 1
+done <<<"$legacy"
+
 echo "== upgrade"
 k apply -f "$ROOT/deploy/admission-policy.yaml" >/dev/null
 install "$ROOT/deploy/kubernetes.yaml" "$NS" upgrade false || { echo "upgrade failed"; exit 1; }
