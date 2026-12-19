@@ -72,7 +72,62 @@ k -n "$NS" scale deployment/d2k --replicas=1
 k -n "$NS" rollout status deployment/d2k --timeout=240s
 connect "$NS" 2376 26785 "$certs"
 wait_endpoint 1
+# Deny only the actual controller's status writes. A persisted True gate
+# is not a lease: characterize the degraded state without claiming fail-closed.
+k -n "$NS" get role d2k-swarm-health -o json | jq '.rules' >"$WORKDIR/health-role-rules.json"
+k -n "$NS" get role d2k-swarm-health -o json |
+  jq '.rules |= map(select(.resources != ["pods/status"]))' | k replace -f -
+deadline=$((SECONDS + 30))
+while (( SECONDS < deadline )); do
+  if [[ "$(k auth can-i update pods --subresource=status --as="system:serviceaccount:$NS:d2k" -n "$NS" 2>/dev/null || true)" == no ]]; then
+    break
+  fi
+  sleep 1
+done
+[[ "$(k auth can-i update pods --subresource=status --as="system:serviceaccount:$NS:d2k" -n "$NS" 2>/dev/null || true)" == no ]]
 k -n "$NS" exec "$pod" -c probe -- rm /tmp/ready
+deadline=$((SECONDS + 60))
+denied=false
+while (( SECONDS < deadline )); do
+  if k -n "$NS" logs deployment/d2k --tail=100 | grep 'Unable to update Swarm health readiness' | grep -Fq 'forbidden'; then
+    denied=true
+    break
+  fi
+  sleep 1
+done
+[[ "$denied" == true ]] || { echo "FAIL no evidence of denied status write" >&2; exit 1; }
+echo "OBSERVED ready endpoints with status writes denied: $(endpoint) (not a fail-closed guarantee)"
+# Stop the original container directly in the disposable node runtime, without
+# executing the Deployment's graceful preStop path. Capture its identity first.
+daemon=$(k -n "$NS" get pods -l d2k.portainer.io/component=daemon -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and any(.status.containerStatuses[]?; .name == "d2k" and .ready == true))] | if length == 1 then .[0] else empty end')
+daemon_name=$(jq -er '.metadata.name' <<<"$daemon")
+daemon_node=$(jq -er '.spec.nodeName' <<<"$daemon")
+daemon_id=$(jq -er '.status.containerStatuses[] | select(.name == "d2k" and .state.running != null) | .containerID' <<<"$daemon")
+[[ "$daemon_id" == containerd://* ]]
+env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker exec "$daemon_node" crictl stop --timeout 0 "${daemon_id#containerd://}"
+deadline=$((SECONDS + 120))
+refused=false
+while (( SECONDS < deadline )); do
+  if [[ "$(k -n "$NS" get pod "$daemon_name" -o json | jq -r --arg id "$daemon_id" '[.status.containerStatuses[]? | select(.containerID == $id and .state.running != null)] | length')" == 0 ]]; then
+    if { k -n "$NS" logs "$daemon_name" --tail=100 2>/dev/null || true; k -n "$NS" logs "$daemon_name" --previous --tail=100 2>/dev/null || true; } |
+       grep 'Unable to start Swarm health controller' | grep -Fq 'forbidden'; then
+      refused=true
+      break
+    fi
+  fi
+  sleep 1
+done
+[[ "$refused" == true ]] || { echo "FAIL replacement daemon did not explicitly refuse unsafe startup" >&2; exit 1; }
+[[ "$(k -n "$NS" get endpointslices -l kubernetes.io/service-name=d2k -o json | jq '[.items[].endpoints[] | select(.conditions.ready == true)] | length')" == 0 ]]
+echo "PASS abrupt runtime stop and startup refusal with denied readiness writes; observed workload ready endpoints: $(endpoint)"
+
+# Restore only the test-owned role rules using the current version.
+k -n "$NS" get role d2k-swarm-health -o json |
+  jq --slurpfile rules "$WORKDIR/health-role-rules.json" '.rules = $rules[0]' | k replace -f -
+k -n "$NS" rollout restart deployment/d2k
+k -n "$NS" rollout status deployment/d2k --timeout=240s
+connect "$NS" 2376 26785 "$certs"
 wait_endpoint 0
 [[ "$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')" == "$uid" ]]
-echo "PASS restarted controller reestablished health, then withdrew a failed endpoint without replacing restart-none task"
+echo "PASS restored permissions and controller recovered unhealthy readiness without replacing restart-none task"
+

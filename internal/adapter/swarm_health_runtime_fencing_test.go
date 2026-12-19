@@ -7,12 +7,15 @@ import (
 	"time"
 
 	dockcontainer "github.com/moby/moby/api/types/container"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/portainer/d2k/internal/types"
 )
 
 func TestHealthMonitorStatusConflictRejectsNewRuntime(t *testing.T) {
@@ -140,5 +143,50 @@ func TestHealthStateRejectsCrashLoopTargetWithRunningSidecar(t *testing.T) {
 	})
 	if got := a.healthStateForPod(pod); got != nil {
 		t.Fatalf("cached health exposed for stopped target while sidecar is running: %+v", got)
+	}
+}
+
+func TestHealthLifecycleIgnoresNativeWorkloadWithSwarmMarker(t *testing.T) {
+	ctx := context.Background()
+	a := newHealthcheckTestAdapter()
+	d := testSwarmDeployment("native", 1)
+	delete(d.Labels, types.LabelManagedBy)
+	gate := corev1.PodReadinessGate{ConditionType: corev1.PodConditionType(types.HealthReadinessGate)}
+	d.Spec.Template.Spec.ReadinessGates = []corev1.PodReadinessGate{gate}
+	pod := testSwarmPod("native-a", "native-pod", d.Name, "containerd://native", time.Now())
+	delete(pod.Labels, types.LabelManagedBy)
+	pod.Spec.ReadinessGates = []corev1.PodReadinessGate{gate}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: gate.ConditionType, Status: corev1.ConditionTrue}}
+	controller := true
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "native-rs", Namespace: a.namespace, UID: "native-rs",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: &controller}},
+	}}
+	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &controller}}
+	client := fake.NewSimpleClientset(&d, rs, &pod)
+	a.client = client
+	if err := a.ValidateSwarmHealthMode(ctx); err != nil {
+		t.Fatalf("native readiness gate blocked ordinary daemon startup: %v", err)
+	}
+	a.swarmHealthController = true
+	if err := a.ValidateSwarmHealthMode(ctx); err != nil {
+		t.Fatalf("native health metadata blocked controller startup: %v", err)
+	}
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client.ClearActions()
+	if err := a.reconcileSwarmHealthLifecycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range client.Actions() {
+		switch action.GetVerb() {
+		case "create", "update", "patch", "delete", "delete-collection":
+			t.Fatalf("native workload caused a controller mutation: %v", action)
+		}
+	}
+	current, err := client.CoreV1().Pods(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil || !podHealthConditionReady(*current) {
+		t.Fatalf("native readiness changed: %v", err)
 	}
 }

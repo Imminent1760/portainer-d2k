@@ -870,6 +870,9 @@ func (a *KubernetesDockerAdapter) updatePodHealthCondition(
 			if apierrors.IsConflict(err) {
 				continue
 			}
+			if ctx.Err() == nil {
+				log.Warn().Err(err).Str("pod", pod.Name).Msg("Unable to update Swarm health readiness")
+			}
 			return err
 		}
 		return nil
@@ -959,7 +962,7 @@ func (a *KubernetesDockerAdapter) ValidateSwarmHealthMode(ctx context.Context) e
 		return err
 	}
 	for _, d := range deps.Items {
-		if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 			continue
 		}
 		if swarmHealthGateEnabled(d.Spec.Template.Spec) {
@@ -977,7 +980,7 @@ func (a *KubernetesDockerAdapter) ValidateSwarmHealthMode(ctx context.Context) e
 			return err
 		}
 		for _, pod := range pods.Items {
-			if pod.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue && swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
+			if pod.Labels[types.LabelManagedBy] == types.LabelManagedByValue && pod.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue && swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
 				return fmt.Errorf("pod %q still has a precise Swarm health readiness gate", pod.Name)
 			}
 		}

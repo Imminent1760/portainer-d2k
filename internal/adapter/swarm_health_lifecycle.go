@@ -771,7 +771,7 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 	}
 
 	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
+		LabelSelector: types.LabelManagedBy + "=" + types.LabelManagedByValue + "," + types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
 	})
 	if err != nil {
 		return fmt.Errorf("unable to list Swarm deployments for health lifecycle: %w", err)
