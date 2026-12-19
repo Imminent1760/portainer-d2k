@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -1374,6 +1373,14 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 			continue
 		}
 
+		// Refuse oversized native state before allocating synthetic tasks.
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		if desired < 0 || desired > maxSwarmReplicas || len(result)+int(desired) > maxSwarmTasks {
+			return nil, errdefs.Conflict(fmt.Errorf("service %q exceeds supported Swarm task capacity", dep.Name))
+		}
 		// Find pods for this deployment.
 		pods, podErr := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: fmt.Sprintf("app=%s,%s=%s", dep.Name, types.LabelSwarmManagedBy, types.LabelSwarmManagedByValue),
@@ -1385,10 +1392,8 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 		if podErr != nil {
 			return nil, podErr
 		}
-		// Determine desired replica count.
-		desired := int32(1)
-		if dep.Spec.Replicas != nil {
-			desired = *dep.Spec.Replicas
+		if len(pods.Items) > maxSwarmTasks {
+			return nil, errdefs.Conflict(fmt.Errorf("service %q has too many Pods for Swarm task readback", dep.Name))
 		}
 
 		// Pick a fallback node ID for synthetic tasks.
@@ -1504,6 +1509,9 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 			sort.Ints(slots)
 			for _, slot := range slots {
 				for _, record := range lifecycle.Slots[slotKey(slot)].TaskHistory {
+					if len(result) >= maxSwarmTasks {
+						return nil, errdefs.Conflict(fmt.Errorf("Swarm task history exceeds supported task capacity"))
+					}
 					if nodeID := nodeSwarmIDs[record.NodeName]; nodeID != "" {
 						record.NodeID = nodeID
 					}
@@ -2734,9 +2742,15 @@ func intstrPtr(v intstr.IntOrString) *intstr.IntOrString {
 	return &v
 }
 
+// Bound synthetic task allocation even when a native writer bypasses API validation.
+const (
+	maxSwarmReplicas = 4096
+	maxSwarmTasks    = 16384
+)
+
 func validateSwarmServiceSpec(spec swarmServiceSpec) error {
-	if spec.Mode.Replicated != nil && (spec.Mode.Replicated.Replicas < 0 || spec.Mode.Replicated.Replicas > math.MaxInt32) {
-		return errdefs.InvalidParameter(fmt.Errorf("replicas must be between 0 and %d", math.MaxInt32))
+	if spec.Mode.Replicated != nil && (spec.Mode.Replicated.Replicas < 0 || spec.Mode.Replicated.Replicas > maxSwarmReplicas) {
+		return errdefs.InvalidParameter(fmt.Errorf("replicas must be between 0 and %d", maxSwarmReplicas))
 	}
 	policy := spec.TaskTemplate.RestartPolicy
 	if policy == nil {

@@ -158,8 +158,14 @@ func (a *KubernetesDockerAdapter) loadSwarmHealthLifecycleState(
 	if state.ServiceUID != string(deployment.UID) || cm.Labels[types.LabelManagedBy] != types.LabelManagedByValue || cm.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue || cm.Labels[types.LabelSwarmService] != deployment.Name {
 		return nil, cm, fmt.Errorf("%w: lifecycle record ownership mismatch for %q", errCorruptSwarmHealthState, deployment.Name)
 	}
+	if owner := metav1.GetControllerOf(cm); owner == nil || owner.APIVersion != "apps/v1" || owner.Kind != "Deployment" || owner.Name != deployment.Name || owner.UID != deployment.UID || cm.DeletionTimestamp != nil {
+		return nil, cm, fmt.Errorf("%w: lifecycle ConfigMap owner mismatch for %q", errCorruptSwarmHealthState, deployment.Name)
+	}
 	if state.Slots == nil {
 		state.Slots = map[string]*swarmHealthSlotState{}
+	}
+	if err := validateSwarmSlots(&state); err != nil {
+		return nil, cm, err
 	}
 	state.ServiceUID = string(deployment.UID)
 	if state.ServiceGeneration > deployment.Generation {
@@ -180,6 +186,41 @@ func (a *KubernetesDockerAdapter) loadSwarmHealthLifecycleState(
 	return &state, cm, nil
 }
 
+func validateSwarmSlots(state *swarmHealthLifecycleState) error {
+	seenPods := map[string]bool{}
+	seenTasks := map[string]bool{}
+	if len(state.Slots) > maxSwarmTasks {
+		return fmt.Errorf("%w: too many slots", errCorruptSwarmHealthState)
+	}
+	for key, slot := range state.Slots {
+		if slot == nil || slot.Slot <= 0 || slot.Slot > maxSwarmTasks || key != slotKey(slot.Slot) {
+			return fmt.Errorf("%w: invalid slot key %q", errCorruptSwarmHealthState, key)
+		}
+		if slot.CurrentPodUID != "" {
+			if seenPods[slot.CurrentPodUID] || slot.CurrentPodName == "" {
+				return fmt.Errorf("%w: invalid or duplicate Pod identity in slot %q", errCorruptSwarmHealthState, key)
+			}
+			seenPods[slot.CurrentPodUID] = true
+		}
+		if slot.CurrentPodUID != "" && slot.CurrentTaskID != "" {
+			if seenTasks[slot.CurrentTaskID] {
+				return fmt.Errorf("%w: duplicate current task in slot %q", errCorruptSwarmHealthState, key)
+			}
+			seenTasks[slot.CurrentTaskID] = true
+		}
+		if slot.Pending != nil && (slot.Pending.FailedPodUID == "" || slot.Pending.FailedPodName == "" || slot.Pending.FailedTaskID == "" || slot.Pending.ReplacementTaskID == "" || slot.Pending.FailedTaskID == slot.Pending.ReplacementTaskID) {
+			return fmt.Errorf("%w: invalid replacement identity in slot %q", errCorruptSwarmHealthState, key)
+		}
+		for _, record := range slot.TaskHistory {
+			if record.Slot != slot.Slot || record.ID == "" || seenTasks[record.ID] {
+				return fmt.Errorf("%w: invalid or duplicate historical task in slot %q", errCorruptSwarmHealthState, key)
+			}
+			seenTasks[record.ID] = true
+		}
+	}
+	return nil
+}
+
 func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	ctx context.Context,
 	deployment appsv1.Deployment,
@@ -187,6 +228,9 @@ func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	cm *corev1.ConfigMap,
 ) (*corev1.ConfigMap, error) {
 	if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
+		return nil, err
+	}
+	if err := validateSwarmSlots(state); err != nil {
 		return nil, err
 	}
 	raw, err := boundedSwarmHealthState(state, desiredReplicaCount(deployment))
@@ -260,7 +304,7 @@ func desiredReplicaCount(deployment appsv1.Deployment) int {
 func parseSwarmSlotLabel(pod corev1.Pod) int {
 	raw := pod.Labels[types.LabelSwarmSlot]
 	slot, err := strconv.Atoi(raw)
-	if err != nil || slot <= 0 {
+	if err != nil || slot <= 0 || slot > maxSwarmTasks {
 		return 0
 	}
 	return slot
@@ -340,6 +384,9 @@ func (a *KubernetesDockerAdapter) ensureSwarmSlotAssignments(
 	deployment appsv1.Deployment,
 	pods []corev1.Pod,
 ) (*swarmHealthLifecycleState, error) {
+	if desiredReplicaCount(deployment) > maxSwarmReplicas || len(pods) > maxSwarmTasks {
+		return nil, fmt.Errorf("service %q exceeds supported Swarm slot capacity", deployment.Name)
+	}
 	sort.Slice(pods, func(i, j int) bool {
 		if pods[i].CreationTimestamp.Equal(&pods[j].CreationTimestamp) {
 			return string(pods[i].UID) < string(pods[j].UID)
