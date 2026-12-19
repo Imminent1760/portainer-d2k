@@ -96,7 +96,7 @@ func (a *KubernetesDockerAdapter) CopyToContainer(ctx context.Context, nameOrID,
 func (a *KubernetesDockerAdapter) checkCopyStopped(ctx context.Context, d *appsv1.Deployment) error {
 	started := replicasOf(d) > 0
 	if runsAsPod(*d) {
-		pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(d.Name))
+		pods, err := a.lifecyclePods(ctx, d)
 		if err != nil {
 			return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 		}

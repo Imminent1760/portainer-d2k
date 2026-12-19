@@ -494,7 +494,11 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	}
 	if getErr == nil && (d.Spec.Replicas == nil || *d.Spec.Replicas == 0) {
 		// Stopped, and no pod left to wait for: as Docker, change nothing.
-		if list, err := a.lifecyclePods(ctx, d); err == nil && len(list.Items) == 0 {
+		list, err := a.lifecyclePods(ctx, d)
+		if err != nil {
+			return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
+		}
+		if len(list.Items) == 0 {
 			return errdefs.NotModified(fmt.Errorf("container %q is not running", name))
 		}
 	}
@@ -512,14 +516,16 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 		// shorter one, given on a delete of its own, takes over.
 		grace = stopGracePeriod(*timeout)
 		pods := a.client.CoreV1().Pods(a.namespace)
-		if list, err := a.lifecyclePods(ctx, d); err == nil {
-			for _, p := range list.Items {
-				if err := a.verifyIsolationMutation(ctx); err != nil {
-					return err
-				}
-				if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !errors.IsNotFound(err) {
-					return fmt.Errorf("unable to stop the pod of %q: %w", resolved, err)
-				}
+		list, err := a.lifecyclePods(ctx, d)
+		if err != nil {
+			return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
+		}
+		for _, p := range list.Items {
+			if err := a.verifyIsolationMutation(ctx); err != nil {
+				return err
+			}
+			if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !errors.IsNotFound(err) {
+				return fmt.Errorf("unable to stop the pod of %q: %w", resolved, err)
 			}
 		}
 	}
@@ -565,8 +571,11 @@ func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name strin
 		return err
 	}
 	// As Docker, change nothing for a container that runs (or restarts).
-	if pods, err := a.lifecyclePods(ctx, d); err == nil &&
-		(runsAsPod(*d) || d.Spec.Replicas != nil && *d.Spec.Replicas > 0) && containerState(*d, pods.Items, time.Now()).Running {
+	pods, err := a.lifecyclePods(ctx, d)
+	if err != nil {
+		return fmt.Errorf("unable to list the pods of %q: %w", resolved, err)
+	}
+	if (runsAsPod(*d) || d.Spec.Replicas != nil && *d.Spec.Replicas > 0) && containerState(*d, pods.Items, time.Now()).Running {
 		return errdefs.NotModified(fmt.Errorf("container %q is already running", name))
 	}
 	// A container an earlier d2k created that was running when d2k started

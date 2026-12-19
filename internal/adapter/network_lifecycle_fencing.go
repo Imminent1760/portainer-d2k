@@ -78,13 +78,6 @@ func (a *KubernetesDockerAdapter) verifyIsolationMutation(ctx context.Context) e
 	return err
 }
 
-func (a *KubernetesDockerAdapter) isolatedPodOwnedBy(ctx context.Context, d *appsv1.Deployment, p corev1.Pod) (bool, error) {
-	if a.isolation == nil {
-		return true, nil
-	}
-	return a.podOwnedByDeployment(ctx, d, p)
-}
-
 // Labels select candidates; controller UIDs establish their workload identity.
 func (a *KubernetesDockerAdapter) podOwnedByDeployment(ctx context.Context, d *appsv1.Deployment, p corev1.Pod) (bool, error) {
 	if d.UID == "" || p.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
@@ -119,17 +112,20 @@ func (a *KubernetesDockerAdapter) podOwnedByDeployment(ctx context.Context, d *a
 
 func (a *KubernetesDockerAdapter) lifecyclePods(ctx context.Context, d *appsv1.Deployment) (*corev1.PodList, error) {
 	list, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(d.Name))
-	if err != nil || a.isolation == nil {
-		return list, err
+	if err != nil {
+		return nil, err
 	}
 	result := list.DeepCopy()
 	result.Items = nil
 	for _, p := range list.Items {
-		owned, err := a.isolatedPodOwnedBy(ctx, d, p)
+		owned, err := a.podOwnedByDeployment(ctx, d, p)
 		if err != nil {
 			return nil, err
 		}
 		if owned {
+			if p.UID == "" {
+				return nil, errdefs.Conflict(fmt.Errorf("owned Pod %q has no UID", p.Name))
+			}
 			result.Items = append(result.Items, p)
 		}
 	}

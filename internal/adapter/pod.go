@@ -101,17 +101,17 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 		// the container runs once. A pod of that name whose run ended is an
 		// earlier run's: this start runs a new one.
 		if existing, getErr := pods.Get(ctx, pod.Name, metav1.GetOptions{}); getErr == nil {
-			owned, ownerErr := a.isolatedPodOwnedBy(ctx, d, *existing)
+			owned, ownerErr := a.podOwnedByDeployment(ctx, d, *existing)
 			if ownerErr != nil {
 				return ownerErr
 			}
-			if !owned {
+			if !owned || existing.UID == "" {
 				return errdefs.Conflict(fmt.Errorf("direct Pod name is occupied by a foreign workload"))
 			}
 			if existing.DeletionTimestamp == nil && !podEnded(*existing) {
 				return nil
 			}
-		} else if a.isolation != nil && !apierrors.IsNotFound(getErr) {
+		} else {
 			return getErr
 		}
 		pod.Name = truncate(d.Name, 57) + "-" + rand.String(5)

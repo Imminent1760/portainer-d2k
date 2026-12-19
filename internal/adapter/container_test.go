@@ -251,6 +251,7 @@ func TestInspectReportsRestartCount(t *testing.T) {
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace,
 		Labels: map[string]string{"app": "web", types.LabelManagedBy: types.LabelManagedByValue}}}
+	bindLifecycleFixture(t, a, pod, "web")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -926,6 +927,7 @@ func TestStopWaitsForThePod(t *testing.T) {
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace,
 		Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue}}}
+	bindLifecycleFixture(t, a, pod, "db")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -966,6 +968,7 @@ func TestLogsOfAStoppedContainer(t *testing.T) {
 		Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}}}
+	bindLifecycleFixture(t, a, pod, "db")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1038,6 +1041,7 @@ func TestStopRecordsTheExitCode(t *testing.T) {
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}},
 		}}},
 	}
+	bindLifecycleFixture(t, a, pod, "db")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1297,10 +1301,13 @@ func TestRestartRecordsItIsRestarting(t *testing.T) {
 		switch d := action.(k8stesting.UpdateAction).GetObject().(*appsv1.Deployment); *d.Spec.Replicas {
 		case 0:
 			_, recorded = d.Annotations["d2k.portainer.io/restarting"]
+			if err := client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), testNamespace, "db-abc"); err != nil && !apierrors.IsNotFound(err) {
+				t.Error(err)
+			}
 		case 1:
 			// Its pod runs, so the restart does not wait for it.
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace, Labels: d.Spec.Template.Labels},
+				ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace, UID: "test-db-pod", Labels: d.Spec.Template.Labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
 				Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
 			}
 			if err := client.Tracker().Add(pod); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -1477,6 +1484,7 @@ func TestStopContainerTimeout(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: testNamespace, Labels: d.Spec.Template.Labels},
 					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 				}
+				bindLifecycleFixture(t, a, pod, "web")
 				if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
@@ -1559,6 +1567,7 @@ func TestStartAndStopReportNotModified(t *testing.T) {
 			Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 		}}},
 	}
+	bindLifecycleFixture(t, a, pod, "web")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}

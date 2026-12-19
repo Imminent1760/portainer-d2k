@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,6 +49,31 @@ func newTestAdapter(t *testing.T, objs ...runtime.Object) (*KubernetesDockerAdap
 		return false, nil, nil
 	})
 	return NewWithClient(client, testNamespace), client
+}
+
+// bindLifecycleFixture gives a simulated Pod its real controller ancestry.
+// Direct runs are owned by the Deployment; replicated runs by its ReplicaSet.
+func bindLifecycleFixture(t *testing.T, a *KubernetesDockerAdapter, p *corev1.Pod, name string) {
+	t.Helper()
+	ctx := context.Background()
+	d, err := a.client.AppsV1().Deployments(testNamespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	if !runsAsPod(*d) {
+		rs, err := a.client.AppsV1().ReplicaSets(testNamespace).Create(ctx, &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: p.Name + "-rs", Namespace: testNamespace, OwnerReferences: []metav1.OwnerReference{*owner}},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner = metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))
+	}
+	p.OwnerReferences = []metav1.OwnerReference{*owner}
+	if len(p.Spec.Containers) == 0 {
+		p.Spec = *d.Spec.Template.Spec.DeepCopy()
+	}
 }
 
 // deployment returns a Deployment in the test namespace with the given UID and labels.

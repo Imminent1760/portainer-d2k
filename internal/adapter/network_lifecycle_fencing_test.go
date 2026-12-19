@@ -73,27 +73,31 @@ func TestIsolationLifecyclePodOwnership(t *testing.T) {
 	d.UID = "web-uid"
 	labels := map[string]string{"app": d.Name, types.LabelManagedBy: types.LabelManagedByValue, isolationMemberLabel: "web-token"}
 	owned := corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: "owned", Namespace: testNamespace, Labels: labels,
+		Name: "owned", Namespace: testNamespace, UID: "owned-uid", Labels: labels,
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: ptr(true)}},
 	}}
 	stale := owned.DeepCopy()
-	stale.Name = "stale"
+	stale.Name, stale.UID = "stale", "stale-uid"
 	stale.OwnerReferences[0].UID = "old-uid"
 	unowned := owned.DeepCopy()
-	unowned.Name, unowned.OwnerReferences = "unowned", nil
+	unowned.Name, unowned.UID, unowned.OwnerReferences = "unowned", "unowned-uid", nil
 	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: testNamespace, UID: "rs-uid", OwnerReferences: owned.OwnerReferences}}
 	child := owned.DeepCopy()
-	child.Name = "replica"
+	child.Name, child.UID = "replica", "replica-uid"
 	child.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: ptr(true)}}
 	a, _ := newTestAdapter(t, &d, &owned, stale, unowned, rs, child)
-	a.isolation = &networkIsolationController{}
-	list, err := a.lifecyclePods(ctx, &d)
-	if err != nil || len(list.Items) != 2 {
-		t.Fatalf("ownership filter: %v %v", list, err)
-	}
-	for _, pod := range list.Items {
-		if pod.Name != "owned" && pod.Name != "replica" {
-			t.Fatalf("unexpected Pod %q", pod.Name)
+	for _, isolated := range []bool{false, true} {
+		if isolated {
+			a.isolation = &networkIsolationController{}
+		}
+		list, err := a.lifecyclePods(ctx, &d)
+		if err != nil || len(list.Items) != 2 {
+			t.Fatalf("isolation %v ownership filter: %v %v", isolated, list, err)
+		}
+		for _, pod := range list.Items {
+			if pod.Name != "owned" && pod.Name != "replica" {
+				t.Fatalf("unexpected Pod %q", pod.Name)
+			}
 		}
 	}
 }
@@ -166,5 +170,26 @@ func TestStandaloneMutationsRejectSwarmWorkloads(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDirectStartRejectsForeignPodAtRunName(t *testing.T) {
+	ctx := context.Background()
+	a, client := newTestAdapter(t)
+	mustCreate(t, a, RunOptions{Name: "job", Image: "busybox", RestartPolicy: "no"})
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: runPodName(d), Namespace: testNamespace, Labels: d.Spec.Template.Labels}}
+	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, foreign, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartContainer(ctx, "job"); !errdefs.IsConflict(err) {
+		t.Fatalf("foreign Pod collision accepted: %v", err)
+	}
+	pods, err := client.CoreV1().Pods(testNamespace).List(ctx, podsOf("job"))
+	if err != nil || len(pods.Items) != 1 || pods.Items[0].Name != foreign.Name {
+		t.Fatalf("foreign Pod was replaced: %v, %v", pods, err)
 	}
 }

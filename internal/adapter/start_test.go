@@ -27,6 +27,7 @@ func startWith(t *testing.T, a *KubernetesDockerAdapter, name string, runOnce bo
 		if !runOnce && len(pods.Items) == 0 {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc", Namespace: testNamespace,
 				Labels: map[string]string{"app": name, types.LabelManagedBy: types.LabelManagedByValue}}}
+			bindLifecycleFixture(t, a, pod, name)
 			if _, err := a.client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
