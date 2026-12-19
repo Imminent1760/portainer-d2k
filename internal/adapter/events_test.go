@@ -86,7 +86,7 @@ func TestPodEventsReportDeaths(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
 				Name:                 "web-k8s",
-				RestartCount:                 restarts,
+				RestartCount:         restarts,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit}},
 			}}},
 		}
@@ -346,8 +346,8 @@ func TestPodEventsReportEachCrashOnce(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyOnFailure},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				Name:                 "web-k8s",
-				RestartCount:         s.restarts, State: s.state,
+				Name:         "web-k8s",
+				RestartCount: s.restarts, State: s.state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 			}}},
 		}
@@ -370,8 +370,8 @@ func TestPodEventsReportAStopAsADeath(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				Name:                 "web-k8s",
-				RestartCount:         restarts, State: state,
+				Name:         "web-k8s",
+				RestartCount: restarts, State: state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 			}}},
 		}
@@ -412,8 +412,8 @@ func TestEventsReportARestartAsAStart(t *testing.T) {
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: managedLabels("web")},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
-				Name:                 "web",
-				RestartCount:         restarts, State: state,
+				Name:         "web",
+				RestartCount: restarts, State: state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}},
 			}}},
 		}

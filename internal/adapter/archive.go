@@ -99,11 +99,15 @@ func (a *KubernetesDockerAdapter) CopyToContainer(ctx context.Context, nameOrID,
 func (a *KubernetesDockerAdapter) checkCopyStopped(ctx context.Context, d *appsv1.Deployment) error {
 	started := replicasOf(d) > 0
 	if runsAsPod(*d) {
+		target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+		if target == "" {
+			return errdefs.Conflict(errors.New("application container identity is ambiguous"))
+		}
 		pods, err := a.lifecyclePods(ctx, d)
 		if err != nil {
 			return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 		}
-		started = slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return p.DeletionTimestamp == nil && !podEnded(p) })
+		started = slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return p.DeletionTimestamp == nil && !podEnded(p, target) })
 	}
 	if started {
 		return errdefs.NotImplemented(errors.New("copying files into a started container is not supported by d2k: copy them before starting it"))
