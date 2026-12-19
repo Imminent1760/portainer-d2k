@@ -118,3 +118,39 @@ func TestDecodeJSONBoundsAndCompleteness(t *testing.T) {
 		})
 	}
 }
+
+// A failing flush must not leave a handler waiting for more stream events.
+type streamRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+	flushErr  error
+}
+
+func (r *streamRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.deadlines = append(r.deadlines, deadline)
+	return nil
+}
+
+func (r *streamRecorder) FlushError() error {
+	return r.flushErr
+}
+
+func TestWriteStreamChunk(t *testing.T) {
+	r := &streamRecorder{ResponseRecorder: httptest.NewRecorder()}
+	if err := WriteStreamChunk(r, func() error {
+		if len(r.deadlines) != 1 || !r.deadlines[0].After(time.Now()) {
+			t.Fatal("write began without a deadline")
+		}
+		_, err := r.Write([]byte("chunk"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Body.String() != "chunk" || len(r.deadlines) != 2 || !r.deadlines[1].IsZero() {
+		t.Fatalf("body %q, deadlines %v", r.Body.String(), r.deadlines)
+	}
+	r.flushErr = errors.New("client gone")
+	if err := WriteStreamChunk(r, nil); !errors.Is(err, r.flushErr) {
+		t.Fatalf("flush error lost: %v", err)
+	}
+}

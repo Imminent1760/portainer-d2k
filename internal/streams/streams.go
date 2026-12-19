@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -69,7 +70,24 @@ func Lifetime(ctx context.Context) context.Context {
 
 type lifetimeConn struct {
 	net.Conn
-	stop func() bool
+	stop    func() bool
+	writeMu sync.Mutex
+}
+
+// Write bounds blocked output, not the duration of an interactive session.
+// Serialize writes so concurrent stdout/stderr cannot extend each other's deadline.
+func (c *lifetimeConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.Conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		_ = c.Close()
+		return 0, err
+	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
 }
 
 func (c *lifetimeConn) Close() error {

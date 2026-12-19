@@ -36,3 +36,15 @@ func TestCopyLogLines(t *testing.T) {
 		t.Fatalf("until 12:00:02 = %q", got)
 	}
 }
+
+// Reject oversized records before allocating or emitting a partial log frame.
+func TestCopyLogLinesRejectsOversizedRecord(t *testing.T) {
+	src := strings.NewReader(strings.Repeat("x", maxContainerLogLineBytes+1))
+	err := copyLogLines(src, time.Time{}, true, func([]byte) error {
+		t.Fatal("oversized log record was emitted")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("oversized log record accepted")
+	}
+}

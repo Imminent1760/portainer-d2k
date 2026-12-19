@@ -333,7 +333,6 @@ func (m *muxWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	m.started = true
 	header := make([]byte, 8)
 	header[0] = 1 // stdout
 	l := uint32(len(p))
@@ -341,13 +340,16 @@ func (m *muxWriter) Write(p []byte) (int, error) {
 	header[5] = byte(l >> 16)
 	header[6] = byte(l >> 8)
 	header[7] = byte(l)
-	if _, err := m.w.Write(header); err != nil {
-		return 0, err
-	}
-	n, err := m.w.Write(p)
-	if f, ok := m.w.(http.Flusher); ok {
-		f.Flush()
-	}
+	var n int
+	err := httputils.WriteStreamChunk(m.w, func() error {
+		m.started = true
+		if _, err := m.w.Write(header); err != nil {
+			return err
+		}
+		var err error
+		n, err = m.w.Write(p)
+		return err
+	})
 	return n, err
 }
 

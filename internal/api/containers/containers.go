@@ -313,10 +313,14 @@ func (h *Handler) Wait(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
+	if err := httputils.WriteStreamChunk(w, nil); err != nil {
+		return
 	}
-	respond := func(code int) { _ = json.NewEncoder(w).Encode(container.WaitResponse{StatusCode: int64(code)}) }
+	respond := func(code int) {
+		_ = httputils.WriteStreamChunk(w, func() error {
+			return json.NewEncoder(w).Encode(container.WaitResponse{StatusCode: int64(code)})
+		})
+	}
 
 	if (condition == "" || condition == "not-running") && !ctr.State.Running && !starting {
 		respond(ctr.State.ExitCode)
@@ -480,32 +484,33 @@ func (h *Handler) Logs(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	if flusher != nil {
-		flusher.Flush()
+	if err := httputils.WriteStreamChunk(w, nil); err != nil {
+		return
 	}
 
 	err = copyLogLines(logs, until, boolParam(q.Get("timestamps")), func(line []byte) error {
-		if _, err := out.Write(line); err != nil {
+		return httputils.WriteStreamChunk(w, func() error {
+			_, err := out.Write(line)
 			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return nil
+		})
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn().Str("context", "ContainersAPI").Str("name", name).Err(err).Msg("Log stream ended")
 	}
 }
 
+const maxContainerLogLineBytes = 1 << 20
+
 // copyLogLines emits timestamped log lines one by one, stopping at the first
 // line after until (when set), and removing each line's timestamp unless
 // keepTimestamps.
 func copyLogLines(src io.Reader, until time.Time, keepTimestamps bool, emit func([]byte) error) error {
-	r := bufio.NewReader(src)
+	r := bufio.NewReaderSize(src, maxContainerLogLineBytes)
 	for {
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := r.ReadSlice('\n')
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			return fmt.Errorf("container log line exceeds %d bytes", maxContainerLogLineBytes)
+		}
 		if len(line) > 0 {
 			stamp, rest, _ := bytes.Cut(line, []byte(" "))
 			if ts, err := time.Parse(time.RFC3339Nano, string(stamp)); err == nil {
@@ -578,7 +583,6 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
 	enc := json.NewEncoder(w)
 	var clock cpuClock
 	for first := true; ; first = false {
@@ -591,11 +595,8 @@ func (h *Handler) Stats(w http.ResponseWriter, r *http.Request) {
 		s := clock.sample(u.CPUNanoCores, u.OnlineCPUs, time.Now())
 		s.ID, s.Name, s.OSType = ctr.ID, ctr.Name, "linux"
 		s.MemoryStats = container.MemoryStats{Usage: uint64(u.MemoryBytes), Limit: uint64(u.MemoryLimit)}
-		if err := enc.Encode(s); err != nil {
+		if err := httputils.WriteStreamChunk(w, func() error { return enc.Encode(s) }); err != nil {
 			return
-		}
-		if flusher != nil {
-			flusher.Flush()
 		}
 		if !stream {
 			return

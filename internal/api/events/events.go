@@ -64,19 +64,15 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
 	enc := json.NewEncoder(w)
-	send := func(m events.Message) {
+	send := func(m events.Message) error {
 		if !matches(args, m) {
-			return
+			return nil
 		}
-		_ = enc.Encode(m)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		return httputils.WriteStreamChunk(w, func() error { return enc.Encode(m) })
 	}
-	if flusher != nil {
-		flusher.Flush()
+	if err := httputils.WriteStreamChunk(w, nil); err != nil {
+		return
 	}
 
 	inRange := func(m events.Message) bool {
@@ -85,8 +81,8 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Get("since") != "" || q.Get("until") != "" {
 		for _, m := range history {
-			if inRange(m) {
-				send(m)
+			if inRange(m) && send(m) != nil {
+				return
 			}
 		}
 	}
@@ -107,9 +103,9 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-deadline:
 			return
-		case m := <-live:
-			if inRange(m) {
-				send(m)
+		case m, ok := <-live:
+			if !ok || inRange(m) && send(m) != nil {
+				return
 			}
 		}
 	}
