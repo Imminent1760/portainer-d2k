@@ -1,9 +1,6 @@
 name: promote-release
 run-name: "${{ github.event.release.tag_name }} release"
 
-# :latest is only updated once a release is genuinely promoted to GitHub's
-# current latest — GitHub allows taking a release out of pre-release without
-# marking it latest, so this stays gated on that distinction.
 on:
   release:
     types: [released]
@@ -11,71 +8,66 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: d2k-publication
+  cancel-in-progress: false
+
+env:
+  IMAGE: portainer/d2k
+
 jobs:
-  check-promotion:
-    name: check-promotion
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.check.outputs.skip }}
-    steps:
-      - name: "[validation] check this release is github's current latest"
-        id: check
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          tag="$TAG"
-
-          # Only act on version-shaped tags.
-          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::notice::$tag doesn't look like a release version — skipping :latest update."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Skip if this promotion isn't GitHub's current latest release, so
-          # :latest can't move backwards. `gh release view` has no isLatest
-          # field — the /releases/latest endpoint is the actual source of
-          # truth for what GitHub considers latest.
-          latest_tag=$(gh api "repos/$REPOSITORY/releases/latest" --jq '.tag_name')
-          if [ "$latest_tag" != "$tag" ]; then
-            echo "::notice::$tag was promoted but is not GitHub's current latest release ($latest_tag is) — skipping :latest update."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-
   update-latest:
-    name: update-latest
+    if: github.repository == 'portainer/d2k'
     runs-on: ubuntu-latest
     environment: portainer
-    needs: [check-promotion]
-    if: needs.check-promotion.outputs.skip != 'true'
     steps:
-      - name: "[preparation] resolve version"
-        id: version
+      - name: Verify release source and resolve its immutable image digest
+        id: release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          tag="$TAG"
-          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release tag: $tag"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag"
             exit 1
           fi
-          echo "value=${tag#v}" >> "$GITHUB_OUTPUT"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          if [[ "$latest" != "$TAG" ]]; then
+            echo "::notice::Not GitHub's current latest release"
+            exit 0
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern d2k-release.json --dir "$RUNNER_TEMP"
+          digest=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg tag "$TAG" \
+            --arg version "${TAG#v}" --arg sha "$sha" --arg image "$IMAGE" '
+            select(.schema == 1 and .repository == $repo and .tag == $tag and
+              .version == $version and .source_sha == $sha and .image == $image) |
+            .digest | select(test("^sha256:[0-9a-f]{64}$"))
+          ' "$RUNNER_TEMP/d2k-release.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "source=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: "[preparation] set up docker buildx"
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
-
-      - name: "[preparation] log in to registry"
-        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
+        if: steps.release.outputs.digest != ''
+      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
+        if: steps.release.outputs.digest != ''
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
 
-      - name: "[execution] update :latest manifest"
+      - name: Recheck latest release and promote only the recorded digest
+        if: steps.release.outputs.digest != ''
         env:
-          VERSION: ${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          SOURCE: ${{ steps.release.outputs.source }}
+          DIGEST: ${{ steps.release.outputs.digest }}
         run: |
-          docker buildx imagetools create \
-            --tag portainer/d2k:latest \
-            "portainer/d2k:$VERSION"
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')" = "$TAG"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')" = "$SOURCE"
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" >/dev/null
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"

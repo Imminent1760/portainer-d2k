@@ -56,9 +56,12 @@ jobs:
           context: .
           push: false
           platforms: linux/amd64,linux/arm64
+          tags: d2k:pr-1
           outputs: type=oci,dest=/tmp/d2k.oci.tar
           sbom: true
           provenance: mode=max
+      - name: Validate the actual Buildx OCI artifact
+        run: python3 .github/ci/validate-oci-layout.py /tmp/d2k.oci.tar /tmp/d2k-oci pr-1
       - name: Verify non-root OCI configuration for both platforms
         run: |
           python3 - <<'PY'

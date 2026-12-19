@@ -443,7 +443,7 @@ Kubernetes namespace
 
 `go test ./...` runs the unit and contract tests; the contract tests check every JSON response against the 1.52 specification. `test/e2e` holds the end-to-end suites, which run d2k on a kind cluster and drive it with the Docker CLI, Docker Compose and Portainer: see [test/e2e/README.md](test/e2e/README.md).
 
-Each release publishes a versioned image (`portainer/d2k:<version>`) and a GitHub pre-release. `portainer/d2k:latest` moves to that image only when the release is promoted to GitHub's latest release, so pin a version in your manifests.
+Upstream publication is restricted to `portainer/d2k` on `develop`. The release workflow requires all four acceptance workflows at the exact source SHA, builds that SHA with SBOM and provenance, and records the resulting multi-platform image digest in `d2k-release.json` on the pre-release. Promotion rechecks GitHub's current latest release and uses the recorded digest, not the mutable version tag. The `portainer` and `portainerci` environments must be independently protected, and registry version tags and release metadata must be protected against external modification. Forks do not publish to the upstream registry. Pin an image digest in production manifests.
 
 ---
 
