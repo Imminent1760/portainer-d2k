@@ -57,10 +57,6 @@ d2k's behaviour changes, then regenerate the document.
 | standalone | `d2k`       | `tcp://localhost:31112` |
 | swarm      | `d2k-swarm` | `tcp://localhost:31111` |
 
-CI uses these explicit loopback NodePort mappings and authenticated preflight
-rather than a long-lived kubectl port-forward, which can exit after a Docker
-exec/attach connection resets. The production private API Service is unchanged.
-
 Re-run `setup.sh` after code changes; it rebuilds the image and restarts both
 instances. Set `CLUSTER` to use a kind cluster with another name.
 
@@ -121,7 +117,17 @@ created (`d2k.portainer.io/managed-by=d2k`) before and after the run.
 
 `forward-port-compatibility.yml` runs these suites in disposable Kind clusters: Docker Engine and CLI commands, restart recovery, Pod Security, Compose commands/specification, all thirteen application fixtures, Portainer API integration, install lifecycle and upgrade from the pinned upstream integration base. Its result is required by the release workflow for the exact release SHA. Known gaps remain explicit in the scripts and are not evidence of support. This gate does not cover all historical release versions, other storage classes, or enforced workload network isolation; see the separate Cilium gate.
 
-CI runs the client suites against private ClusterIP fixtures (`D2K_E2E_PRIVATE=1`) using loopback-only supervised Kubernetes port-forwards. An authenticated `_ping` and bounded Docker version request must succeed on both modes before a suite runs. The forwarding process is reestablished after Pod replacement; Cilium tests separately exercise the actual in-cluster ingress policy. The manual NodePort fixture remains available for explicit exposure testing.
+CI runs the client suites against private ClusterIP fixtures (`D2K_E2E_PRIVATE=1`).
+On the disposable Linux runner, `with-api-preflight.sh` uses a loopback-only
+TCP relay that dials the stable Service IP from the Kind node's network
+namespace. It requires root through noninteractive sudo and Python 3.12+;
+TLS is end-to-end, and each client connection has its own upstream socket.
+A connection reset or Pod replacement cannot terminate the listening socket.
+Authenticated ping, Docker version and namespace identity must all pass in
+both modes before the suite runs. This transport tests the actual private
+Service dataplane, not external NodePort exposure or enforced ingress policy;
+the separate Cilium gate covers those. The manual NodePort fixture remains
+available for explicit exposure testing.
 
 ### Historical MinIO corpus fixture
 

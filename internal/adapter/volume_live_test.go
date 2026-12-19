@@ -158,7 +158,7 @@ func TestLiveDeploymentDeleteRetriesStatusOnly(t *testing.T) {
 					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
 					Template: corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: labels},
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: name, Image: "busybox:1.37.0"}}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: name, Image: "busybox:1.37.0"}}},
 					},
 				},
 			}, metav1.CreateOptions{})

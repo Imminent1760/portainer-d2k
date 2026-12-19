@@ -37,7 +37,6 @@ jobs:
           version: v0.31.0
           node_image: kindest/node:v1.35.0
           cluster_name: d2k
-          config: .github/ci/kind-compatibility.yaml
           wait: 180s
       - name: Record exact candidate and client versions
         run: |
@@ -46,9 +45,11 @@ jobs:
           docker version
           docker compose version
           kubectl version
-      - name: Build disposable loopback-mapped daemon fixtures
+      - name: Build disposable private daemon fixtures
         id: setup
         if: matrix.suite != 'portainer' && matrix.suite != 'upgrade'
+        env:
+          D2K_E2E_PRIVATE: "1"
         run: bash test/e2e/setup.sh
       - name: Docker Engine integration
         if: matrix.suite == 'cli'
