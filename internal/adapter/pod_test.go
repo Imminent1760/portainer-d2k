@@ -110,11 +110,14 @@ func TestWaitUntilRunStartedTimesOutWhileStarting(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The pod never reports a status, so the container is "starting" forever.
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	start := time.Now()
-	go func() { a.waitUntilRunStarted(ctx, "web", 100*time.Millisecond); close(done) }()
+	go func() { done <- a.waitUntilRunStarted(ctx, "web", 100*time.Millisecond) }()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("waitUntilRunStarted took %s, want close to its 100ms timeout", elapsed)
 		}
@@ -138,10 +141,13 @@ func TestWaitUntilRunStartedReturnsWhenDeploymentIsGone(t *testing.T) {
 	if err := client.AppsV1().Deployments(testNamespace).Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { a.waitUntilRunStarted(ctx, "web", 5*time.Second); close(done) }()
+	done := make(chan error, 1)
+	go func() { done <- a.waitUntilRunStarted(ctx, "web", 5*time.Second) }()
 	select {
-	case <-done:
+	case err := <-done:
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected missing Deployment error: %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("waitUntilRunStarted did not return once the deployment was gone")
 	}
@@ -162,10 +168,13 @@ func TestWaitUntilRunStartedReturnsOnListError(t *testing.T) {
 	client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("list failed")
 	})
-	done := make(chan struct{})
-	go func() { a.waitUntilRunStarted(ctx, "web", 5*time.Second); close(done) }()
+	done := make(chan error, 1)
+	go func() { done <- a.waitUntilRunStarted(ctx, "web", 5*time.Second) }()
 	select {
-	case <-done:
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "list failed") {
+			t.Fatalf("expected list failure: %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("waitUntilRunStarted did not return on a list error")
 	}

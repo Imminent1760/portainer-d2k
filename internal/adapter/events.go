@@ -224,7 +224,7 @@ func (a *KubernetesDockerAdapter) watchEvents(ctx context.Context, state *eventS
 				}
 				// A previously verified UID can finish deletion after its
 				// ReplicaSet disappears. Never attach a new UID by name.
-				if !owned && !(e.Type == watch.Deleted && state.podApp[string(p.UID)] == d.Name) {
+				if !owned && (e.Type != watch.Deleted || state.podApp[string(p.UID)] != d.Name) {
 					continue
 				}
 				now := time.Now()
