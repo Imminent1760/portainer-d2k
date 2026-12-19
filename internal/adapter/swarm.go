@@ -1315,7 +1315,7 @@ func (a *KubernetesDockerAdapter) deleteSwarmService(ctx context.Context, d *app
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
 	}
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{PropagationPolicy: ptr(metav1.DeletePropagationForeground), Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
+	if err := a.deleteUnchangedDeployment(ctx, d); err != nil {
 		return err
 	}
 	for _, s := range svcs.Items {

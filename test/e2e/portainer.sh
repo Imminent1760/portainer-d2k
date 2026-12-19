@@ -28,37 +28,54 @@ k -n "$PNS" create deployment portainer --image="$PORTAINER_IMAGE" --port=9443 -
 k -n "$PNS" expose deployment portainer --port=9443 >/dev/null
 k -n "$PNS" rollout status deploy/portainer --timeout=180s >/dev/null || { echo "Portainer did not start"; exit 1; }
 
-# forward: (re)start the port-forward to Portainer and wait until it answers.
+# Forward only the Portainer HTTPS API, not the Docker upgraded connections.
 forward() {
-	pkill -f "port-forward svc/portainer $PORT:" 2>/dev/null
-	k -n "$PNS" port-forward svc/portainer "$PORT:9443" >/dev/null 2>&1 &
-	forwards+=($!)
+	kubectl --context "$CONTEXT" -n "$PNS" port-forward --address 127.0.0.1 svc/portainer "$PORT:9443" >"$WORKDIR/portainer-forward.log" 2>&1 &
+	forwards+=("$!")
 	for _ in $(seq 30); do
-		curl -sk -m 3 "https://localhost:$PORT/api/system/status" >/dev/null && return 0
+		curl -skf -m 3 "https://127.0.0.1:$PORT/api/system/status" >/dev/null && return 0
 		sleep 1
 	done
 	return 1
 }
 forward || { echo "Portainer unreachable"; exit 1; }
 
-# api METHOD PATH [curl args]: call Portainer's API as admin, body in
-# $WORKDIR/body, prints the HTTP status. Restarts a dropped port-forward.
+# Do not replay a mutation after an ambiguous transport failure.
 api() {
-	local m=$1 path=$2 code
+	local m=$1 path=$2
 	shift 2
-	for _ in 1 2; do
-		code=$(curl -sk -X "$m" "https://localhost:$PORT/api$path" -H "Authorization: Bearer ${JWT:-}" \
-			-o "$WORKDIR/body" -w '%{http_code}' "$@")
-		[ "$code" != 000 ] && break
-		forward
-	done
-	echo "$code"
+	: >"$WORKDIR/body"
+	curl -sk --connect-timeout 5 --max-time 180 -X "$m" "https://127.0.0.1:$PORT/api$path" -H "Authorization: Bearer ${JWT:-}" \
+		-o "$WORKDIR/body" -w '%{http_code}' "$@"
 }
-# expect CODE METHOD PATH [curl args]: api, and fail unless it answers CODE.
 expect() {
-	local want=$1
+	local want=$1 method=$2 path=$3 got
 	shift
-	[ "$(api "$@")" = "$want" ] || { echo "  $* -> $(api "$@") $(head -c 200 "$WORKDIR/body")" >&2; return 1; }
+	got=$(api "$@") || return 1
+	if [[ "$got" != "$want" ]]; then
+		echo "  $method $path: expected $want, got $got" >&2
+		# Do not print auth, setup tokens or certificate request arguments.
+		if [[ "$path" == /stacks/* ]]; then
+			head -c 1000 "$WORKDIR/body" >&2
+			echo >&2
+		fi
+		return 1
+	fi
+}
+# Unlike the generic upgrade helper, retain the sanitized failure diagnostic.
+check() {
+	local name=$1
+	shift
+	if "$@" >"$WORKDIR/check.out" 2>&1; then
+		echo "PASS   $name"
+		pass=$((pass + 1))
+	else
+		echo "FAIL   $name"
+		if [[ "$name" == stack* ]]; then
+			tail -n 10 "$WORKDIR/check.out" >&2
+		fi
+		fail=$((fail + 1))
+	fi
 }
 body() { python3 -c "import json,sys; d=json.load(open('$WORKDIR/body')); sys.exit(0 if ($1) else 1)"; }
 JSON=(-H Content-Type:application/json)
@@ -150,18 +167,33 @@ volumes:
 SHOP="$D/containers/json?all=1&filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dshop%22%5D%7D"
 check "stack deploy" expect 200 POST "/stacks/create/standalone/string?endpointId=1" "${JSON[@]}" -d "$STACK"
 sleep 20
-stack_up() { api GET "$SHOP" >/dev/null && body 'sorted((c["Names"][0], c["State"]) for c in d) == [("/shop-cache-1", "running"), ("/shop-init-1", "exited"), ("/shop-web-1", "running")]'; }
+stack_up() { [[ "$(api GET "$SHOP")" == 200 ]] && body 'sorted((c["Names"][0], c["State"]) for c in d) == [("/shop-cache-1", "running"), ("/shop-init-1", "exited"), ("/shop-web-1", "running")]'; }
 check "stack containers up" stack_up
 check "stack stop" expect 200 POST "/stacks/1/stop?endpointId=1"
 check "stack start" expect 200 POST "/stacks/1/start?endpointId=1"
+wait_stack_up() {
+	for _ in $(seq 30); do
+		stack_up && return 0
+		sleep 2
+	done
+	return 1
+}
+check "stack running after start" wait_stack_up
 UPDATE=$(python3 -c 'import json, sys; s = json.loads(sys.argv[1]); print(json.dumps({"StackFileContent": s["StackFileContent"].replace("8090:80", "8091:80"), "Env": s["Env"], "Prune": True}))' "$STACK")
 check "stack update" expect 200 PUT "/stacks/1?endpointId=1" "${JSON[@]}" -d "$UPDATE"
 sleep 15
-new_port() { api GET "$SHOP" >/dev/null && body 'any(p.get("PublicPort") == 8091 for c in d for p in c["Ports"])'; }
+new_port() { [[ "$(api GET "$SHOP")" == 200 ]] && body 'any(p.get("PublicPort") == 8091 for c in d for p in c["Ports"])'; }
 check "stack web on its new port" new_port
 check "stack delete" expect 204 DELETE "/stacks/1?endpointId=1"
-sleep 10
-stack_gone() { api GET "$SHOP" >/dev/null && body 'd == []'; }
+stack_gone() {
+	for _ in $(seq 30); do
+		if [[ "$(api GET "$SHOP")" == 200 ]] && body 'd == []'; then
+			return 0
+		fi
+		sleep 2
+	done
+	return 1
+}
 check "stack containers gone" stack_gone
 
 echo "== clean up"
@@ -170,4 +202,10 @@ check "remove containers" remove_containers
 sleep 5
 check "remove volume" expect 204 DELETE "$D/volumes/webdata"
 check "remove network" expect 204 DELETE "$D/networks/appnet"
+if (( fail != 0 )); then
+	k -n "$NS" get deploy,pods,svc,pvc -o wide >&2 || true
+	k -n "$NS" logs deployment/d2k --tail=100 >&2 || true
+	# Print only stack-related Portainer errors, not initial setup credentials.
+	k -n "$PNS" logs deployment/portainer --tail=200 | grep -Ei 'stack|compose' >&2 || true
+fi
 result

@@ -51,8 +51,9 @@ for i in d[\"items\"]:
 
 check "Docker API recovers after a pod delete" bash -c '
   k() { kubectl --context '"$CONTEXT"' "$@"; }
+  for _ in $(seq 30); do docker version -f "{{.Server.Version}}" && break; sleep 2; done
   docker version -f "{{.Server.Version}}" &&
-  k -n d2k delete pod -l app=d2k --wait=true >/dev/null &&
+  k -n d2k delete pod -l d2k.portainer.io/component=daemon --wait=true >/dev/null &&
   k -n d2k rollout status deployment/d2k --timeout=120s >/dev/null &&
   for _ in $(seq 30); do docker version -f "{{.Server.Version}}" && exit 0; sleep 2; done
   exit 1'
@@ -70,8 +71,8 @@ check "a force-deleted run-once container isn't Exited(0)" bash -c '
     sleep 1
   done &&
   code=$(docker inspect -f {{.State.ExitCode}} e2e-resilience-once) &&
-  docker rm -f e2e-resilience-once >/dev/null 2>&1
-  [ "$code" != 0 ]'
+  docker rm -f e2e-resilience-once >/dev/null 2>&1 &&
+  [[ "$code" =~ ^[0-9]+$ && "$code" != 0 ]]'
 
 # Restarting d2k mid compose-up must still converge, and a clean compose
 # down afterwards must leave nothing behind.

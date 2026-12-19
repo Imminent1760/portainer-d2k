@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/portainer/d2k/internal/errdefs"
 	"github.com/portainer/d2k/internal/types"
@@ -156,4 +157,47 @@ func (a *KubernetesDockerAdapter) verifyIsolationPodTemplate(ctx context.Context
 		return errdefs.Conflict(fmt.Errorf("workload template changed before direct Pod start"))
 	}
 	return a.checkIsolationLease(ctx)
+}
+
+
+// deleteUnchangedDeployment retries resource-version conflicts caused by native
+// status updates, not a concurrent change to the workload or its ownership.
+func (a *KubernetesDockerAdapter) deleteUnchangedDeployment(ctx context.Context, expected *appsv1.Deployment) error {
+	api := a.client.AppsV1().Deployments(a.namespace)
+	// The Deployment controller owns its revision annotation and managedFields.
+	// Compare every other metadata field, including the run and network intent.
+	intent := func(d *appsv1.Deployment) *metav1.ObjectMeta {
+		m := d.ObjectMeta.DeepCopy()
+		m.ResourceVersion = ""
+		m.ManagedFields = nil
+		delete(m.Annotations, "deployment.kubernetes.io/revision")
+		if len(m.Annotations) == 0 {
+			m.Annotations = nil
+		}
+		if len(m.Labels) == 0 {
+			m.Labels = nil
+		}
+		return m
+	}
+	want := intent(expected)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		current, err := api.Get(ctx, expected.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.UID != expected.UID || current.DeletionTimestamp != nil ||
+			!reflect.DeepEqual(intent(current), want) || !reflect.DeepEqual(current.Spec, expected.Spec) {
+			return errdefs.Conflict(fmt.Errorf("workload %q changed before removal", expected.Name))
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		return api.Delete(ctx, current.Name, metav1.DeleteOptions{
+			PropagationPolicy: ptr(metav1.DeletePropagationForeground),
+			Preconditions:     &metav1.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion},
+		})
+	})
 }

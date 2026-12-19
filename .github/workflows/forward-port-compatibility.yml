@@ -37,6 +37,7 @@ jobs:
           version: v0.31.0
           node_image: kindest/node:v1.35.0
           cluster_name: d2k
+          config: .github/ci/kind-compatibility.yaml
           wait: 180s
       - name: Record exact candidate and client versions
         run: |
@@ -45,36 +46,34 @@ jobs:
           docker version
           docker compose version
           kubectl version
-      - name: Build the private daemon fixtures
+      - name: Build disposable loopback-mapped daemon fixtures
         id: setup
         if: matrix.suite != 'portainer' && matrix.suite != 'upgrade'
-        env:
-          D2K_E2E_PRIVATE: "1"
         run: bash test/e2e/setup.sh
       - name: Docker Engine integration
         if: matrix.suite == 'cli'
-        run: bash test/e2e/with-api-forwards.sh bash test/e2e/run.sh
+        run: bash test/e2e/with-api-preflight.sh bash test/e2e/run.sh
       - name: Docker CLI command coverage
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/with-api-forwards.sh bash test/e2e/cli-commands.sh
+        run: bash test/e2e/with-api-preflight.sh bash test/e2e/cli-commands.sh
       - name: Daemon restart recovery
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/with-api-forwards.sh bash test/e2e/resilience.sh
+        run: bash test/e2e/with-api-preflight.sh bash test/e2e/resilience.sh
       - name: Pod Security compatibility
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/with-api-forwards.sh bash test/e2e/pod-security.sh
+        run: bash test/e2e/with-api-preflight.sh bash test/e2e/pod-security.sh
       - name: Docker Compose command coverage
         if: matrix.suite == 'compose'
-        run: bash test/e2e/with-api-forwards.sh bash test/e2e/compose_commands.sh
+        run: bash test/e2e/with-api-preflight.sh bash test/e2e/compose_commands.sh
       - name: Compose Specification fixtures
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'compose' }}
-        run: bash test/e2e/with-api-forwards.sh python3 test/e2e/compose_spec.py
+        run: bash test/e2e/with-api-preflight.sh python3 test/e2e/compose_spec.py
       - name: Real application corpus (part one)
         if: matrix.suite == 'corpus-a'
-        run: bash test/e2e/with-api-forwards.sh python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
+        run: bash test/e2e/with-api-preflight.sh python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
       - name: Real application corpus (part two)
         if: matrix.suite == 'corpus-b'
-        run: bash test/e2e/with-api-forwards.sh python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
+        run: bash test/e2e/with-api-preflight.sh python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
       - name: Actual Portainer API integration
         if: matrix.suite == 'portainer'
         run: |

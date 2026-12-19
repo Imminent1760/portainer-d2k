@@ -193,3 +193,63 @@ func TestDirectStartRejectsForeignPodAtRunName(t *testing.T) {
 		t.Fatalf("foreign Pod was replaced: %v, %v", pods, err)
 	}
 }
+
+func TestDeleteUnchangedDeploymentRetriesOnlyControllerStatus(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(*appsv1.Deployment)
+		retry  bool
+	}{
+		{"status and controller revision", func(d *appsv1.Deployment) {
+			d.Status.ObservedGeneration = d.Generation
+			d.Annotations["deployment.kubernetes.io/revision"] = "2"
+		}, true},
+		{"successor", func(d *appsv1.Deployment) { d.UID = "new-uid" }, false},
+		{"desired replicas", func(d *appsv1.Deployment) { d.Spec.Replicas = ptr(int32(1)); d.Generation++ }, false},
+		{"run metadata", func(d *appsv1.Deployment) { d.Annotations[types.AnnotationStartedAt] = "new-run" }, false},
+		{"ownership", func(d *appsv1.Deployment) { delete(d.Labels, types.LabelManagedBy) }, false},
+		{"swarm ownership", func(d *appsv1.Deployment) { d.Labels[types.LabelSwarmManagedBy] = types.LabelSwarmManagedByValue }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			old := deployment("web", "old-uid", managed())
+			old.ResourceVersion, old.Generation = "1", 1
+			old.Spec.Replicas = ptr(int32(0))
+			old.Annotations = map[string]string{types.AnnotationStartedAt: "old-run", "deployment.kubernetes.io/revision": "1"}
+			a, client := newTestAdapter(t, old)
+			next := old.DeepCopy()
+			next.ResourceVersion = "2"
+			tt.change(next)
+			resource := appsv1.SchemeGroupVersion.WithResource("deployments")
+			attempts := 0
+			client.PrependReactor("delete", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+				wantVersion := "1"
+				if attempts > 1 {
+					wantVersion = "2"
+				}
+				if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != old.UID ||
+					options.Preconditions.ResourceVersion == nil || *options.Preconditions.ResourceVersion != wantVersion {
+					t.Fatalf("delete lost pinned UID/current resource version: %#v", options.Preconditions)
+				}
+				if attempts == 1 {
+					if err := client.Tracker().Update(resource, next, testNamespace); err != nil {
+						return true, nil, err
+					}
+					return true, nil, apierrors.NewConflict(resource.GroupResource(), old.Name, fmt.Errorf("resource version changed"))
+				}
+				return false, nil, nil
+			})
+			err := a.RemoveContainer(ctx, old.Name)
+			current, getErr := client.AppsV1().Deployments(testNamespace).Get(ctx, old.Name, metav1.GetOptions{})
+			if tt.retry {
+				if err != nil || attempts != 2 || !apierrors.IsNotFound(getErr) {
+					t.Fatalf("status-only conflict did not converge: %v, attempts=%d, remaining=%v", err, attempts, getErr)
+				}
+			} else if err == nil || attempts != 1 || getErr != nil || current.UID != next.UID || current.ResourceVersion != next.ResourceVersion {
+				t.Fatalf("stale removal mutated changed workload: err=%v, attempts=%d, current=%v, getErr=%v", err, attempts, current, getErr)
+			}
+		})
+	}
+}

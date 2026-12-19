@@ -772,7 +772,7 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	if err := a.verifyIsolationMutation(steps); err != nil {
 		return err
 	}
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{PropagationPolicy: ptr(metav1.DeletePropagationForeground), Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
+	if err := a.deleteUnchangedDeployment(steps, d); err != nil {
 		return fmt.Errorf("unable to delete deployment %q: %w", resolved, err)
 	}
 

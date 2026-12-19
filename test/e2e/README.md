@@ -20,9 +20,11 @@ nodes:
   extraPortMappings:
   - containerPort: 31111
     hostPort: 31111
+    listenAddress: "127.0.0.1"
     protocol: TCP
   - containerPort: 31112
     hostPort: 31112
+    listenAddress: "127.0.0.1"
     protocol: TCP
 EOF
 ```
@@ -54,6 +56,10 @@ d2k's behaviour changes, then regenerate the document.
 |------------|-------------|-------------------------|
 | standalone | `d2k`       | `tcp://localhost:31112` |
 | swarm      | `d2k-swarm` | `tcp://localhost:31111` |
+
+CI uses these explicit loopback NodePort mappings and authenticated preflight
+rather than a long-lived kubectl port-forward, which can exit after a Docker
+exec/attach connection resets. The production private API Service is unchanged.
 
 Re-run `setup.sh` after code changes; it rebuilds the image and restarts both
 instances. Set `CLUSTER` to use a kind cluster with another name.
