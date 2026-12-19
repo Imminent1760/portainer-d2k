@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -315,7 +316,9 @@ func TestSwarmServiceContainerIsTheTasksContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: testNamespace, UID: "dddddddd-0000-0000-0000-000000000000", Labels: d.Spec.Template.Labels},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: testNamespace, UID: "dddddddd-0000-0000-0000-000000000000", Labels: d.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
+		Spec: d.Spec.Template.Spec,
 		Status: corev1.PodStatus{
 			Phase:             corev1.PodRunning,
 			ContainerStatuses: []corev1.ContainerStatus{{Name: "web", ContainerID: "containerd://0123456789abcdef"}},
@@ -325,9 +328,21 @@ func TestSwarmServiceContainerIsTheTasksContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	foreign := pod.DeepCopy()
+	foreign.Name, foreign.UID, foreign.OwnerReferences = "foreign", "aaaaaaaa-0000-0000-0000-000000000000", nil
+	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, foreign, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
 	tasks, err := a.SwarmListTasks(ctx, "", "")
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("SwarmListTasks() = %v, %v; want one task", tasks, err)
+	}
+	if tasks[0]["ID"] != swarmID(string(pod.UID)) || tasks[0]["Slot"] != 1 {
+		t.Fatalf("task did not resolve the owned Pod: %v", tasks)
+	}
+	if _, err := a.SwarmInspectTask(ctx, swarmID(string(foreign.UID))); !errdefs.IsNotFound(err) {
+		t.Fatalf("foreign task was exposed: %v", err)
 	}
 	status := tasks[0]["Status"].(map[string]any)["ContainerStatus"].(map[string]any)
 	if status["ContainerID"] != containers[0].ID {

@@ -307,25 +307,33 @@ func (h *Handler) serviceLogs(w http.ResponseWriter, r *http.Request, id string)
 	// Bytes 1-3: padding (zero)
 	// Bytes 4-7: payload length (big-endian uint32)
 	w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
-	w.Header().Set("Transfer-Encoding", "chunked")
-	w.WriteHeader(http.StatusOK)
-
 	mw := &muxWriter{w: w}
 	if err := h.adapter.SwarmServiceLogs(r.Context(), mw, id, r.URL.Query()); err != nil {
-		log.Warn().Str("context", "SwarmAPI").Any("service", id).Err(err).Msg("Service logs failed")
+		if !mw.started {
+			w.Header().Del("Content-Type")
+			httputils.WriteErrorFrom(w, err)
+			return
+		}
+		log.Warn().Str("context", "SwarmAPI").Any("service", id).Err(err).Msg("Service logs failed after streaming began")
+		return
+	}
+	if !mw.started {
+		w.WriteHeader(http.StatusOK)
 	}
 }
 
 // muxWriter wraps an http.ResponseWriter and frames each Write call
 // in Docker's 8-byte multiplexed stream header (stdout=1).
 type muxWriter struct {
-	w http.ResponseWriter
+	w       http.ResponseWriter
+	started bool
 }
 
 func (m *muxWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	m.started = true
 	header := make([]byte, 8)
 	header[0] = 1 // stdout
 	l := uint32(len(p))

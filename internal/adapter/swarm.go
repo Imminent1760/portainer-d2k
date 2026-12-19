@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -744,7 +745,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	}
 
 	deploymentAnnotations := map[string]string{
-		types.AnnotationImageRef:              cs.Image,
+		types.AnnotationImageRef:               cs.Image,
 		"d2k.portainer.io/swarm-original-name": spec.Name,
 	}
 	if isDNSRR {
@@ -867,13 +868,6 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 				if existing.Annotations[isolationPublishedAnnotation] != deployment.Annotations[isolationPublishedAnnotation] {
 					return nil, errdefs.Conflict(fmt.Errorf("changing published ports requires service recreation in isolation mode"))
 				}
-				remaining, err := strictIsolationMembership(*deployment)
-				if err != nil {
-					return nil, err
-				}
-				if err := a.revokeIsolationMembership(ctx, *existing, remaining); err != nil {
-					return nil, err
-				}
 				deployment.Labels[isolationMemberLabel] = existing.Labels[isolationMemberLabel]
 				deployment.Spec.Template.Labels[isolationMemberLabel] = existing.Labels[isolationMemberLabel]
 			}
@@ -885,6 +879,15 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			}
 			if err := a.verifySwarmRedeployServices(ctx, existing, a.desiredSwarmServices(spec, deployment, isDNSRR)); err != nil {
 				return nil, err
+			}
+			if a.isolation != nil {
+				remaining, err := strictIsolationMembership(*deployment)
+				if err != nil {
+					return nil, err
+				}
+				if err := a.revokeIsolationMembership(ctx, *existing, remaining); err != nil {
+					return nil, err
+				}
 			}
 			if err := a.checkIsolationLease(ctx); err != nil {
 				return nil, err
@@ -1128,6 +1131,13 @@ func (a *KubernetesDockerAdapter) ensureSwarmServices(ctx context.Context, d *ap
 			if err := a.claimDNSService(ctx, svc, d); err != nil {
 				return err
 			}
+			reclaimed, err := a.client.CoreV1().Services(a.namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if !compatibleSwarmService(reclaimed, svc, d) {
+				return errdefs.Conflict(fmt.Errorf("DNS endpoint %q changed while reclaiming it", svc.Name))
+			}
 			continue
 		}
 		return errdefs.Conflict(fmt.Errorf("service endpoint %q is incompatible or not owned", svc.Name))
@@ -1330,114 +1340,126 @@ func (a *KubernetesDockerAdapter) SwarmServiceLogs(ctx context.Context, w io.Wri
 	if err != nil {
 		return err
 	}
-	deploymentName := d.Name
-	svcID := serviceSwarmID(*d)
-
 	follow := query.Get("follow") == "1" || query.Get("follow") == "true"
 	timestamps := query.Get("timestamps") == "1" || query.Get("timestamps") == "true"
-	tail := query.Get("tail")
-
 	var tailLines *int64
-	if tail != "" && tail != "all" {
-		n := int64(0)
-		if _, scanErr := fmt.Sscan(tail, &n); scanErr == nil && n > 0 {
-			tailLines = &n
+	if tail := query.Get("tail"); tail != "" && tail != "all" {
+		n, err := strconv.ParseInt(tail, 10, 64)
+		if err != nil || n < 0 {
+			return errdefs.InvalidParameter(fmt.Errorf("invalid log tail %q", tail))
 		}
+		tailLines = &n
 	}
-
-	// Find all Pods for this service.
-	pods, err := a.lifecyclePods(ctx, d)
+	podsBySlot, lifecycle, err := a.swarmTaskSlots(ctx, *d)
 	if err != nil {
-		return fmt.Errorf("unable to list pods for service %q: %w", id, err)
+		return err
 	}
-	if len(pods.Items) == 0 {
-		return fmt.Errorf("no pods found for service %q", id)
+	nodeIDs, err := a.nodeNameToSwarmID(ctx)
+	if err != nil {
+		return err
 	}
-
-	// Fan out concurrently to all pods. Each line is prefixed with the Docker
-	// swarm log details context so the CLI can parse task/node/service info.
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	nodeSwarmIDs, _ := a.nodeNameToSwarmID(ctx)
-
-	for i, pod := range pods.Items {
-		if pod.DeletionTimestamp != nil {
+	desired := int32(1)
+	if d.Spec.Replicas != nil {
+		desired = *d.Spec.Replicas
+	}
+	if desired < 0 || desired > maxSwarmReplicas {
+		return errdefs.Conflict(fmt.Errorf("service %q exceeds supported Swarm task capacity", d.Name))
+	}
+	type target struct {
+		pod       corev1.Pod
+		container string
+		prefix    string
+	}
+	targets := []target{}
+	for slot := int32(1); slot <= desired; slot++ {
+		pod, ok := podsBySlot[slot]
+		if !ok {
 			continue
 		}
-		podName := pod.Name
-		podUID := string(pod.UID)
-		slot := i + 1
-		nodeSwarmID := nodeSwarmIDs[pod.Spec.NodeName]
+		if err := a.verifyReadPod(ctx, d, &pod); err != nil {
+			return err
+		}
+		container := workloadContainerName(d.Name, pod.Spec.Containers)
+		if container == "" {
+			return errdefs.Conflict(fmt.Errorf("service Pod %q has no application container", pod.Name))
+		}
+		taskID := swarmCurrentTaskID(pod, slot, lifecycle)
+		pairs := []string{
+			"com.docker.swarm.node.id=" + url.QueryEscape(nodeIDs[pod.Spec.NodeName]),
+			"com.docker.swarm.service.id=" + url.QueryEscape(serviceSwarmID(*d)),
+			"com.docker.swarm.task.id=" + url.QueryEscape(taskID),
+			"com.docker.swarm.task.name=" + url.QueryEscape(fmt.Sprintf("%s.%d.%s", d.Name, slot, taskID)),
+		}
+		targets = append(targets, target{pod: pod, container: container, prefix: strings.Join(pairs, ",") + " "})
+	}
+	if len(targets) == 0 {
+		return errdefs.NotFound(fmt.Errorf("no current task Pods for service %q", id))
+	}
+	// Each task uses a Kubernetes stream and goroutine. Bound fan-out rather
+	// than silently truncating the set of requested task logs.
+	const maxLogStreams = 128
+	if len(targets) > maxLogStreams {
+		return errdefs.InvalidParameter(fmt.Errorf("service logs supports at most %d concurrent task streams", maxLogStreams))
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	failures := make(chan error, len(targets))
+	fail := func(err error) {
+		failures <- err
+		cancel()
+	}
+	for _, t := range targets {
 		wg.Add(1)
-		go func(name, uid, nodeID string, slotNum int) {
+		go func() {
 			defer wg.Done()
-			if err := a.verifyReadPod(ctx, d, &pod); err != nil {
-				log.Warn().Err(err).Msg("service log pod identity changed")
+			if err := a.verifyReadPod(ctx, d, &t.pod); err != nil {
+				fail(err)
 				return
 			}
-			target := workloadContainerName(d.Name, pod.Spec.Containers)
-			if target == "" {
-				return
-			}
-			logOpts := &corev1.PodLogOptions{
-				Container:  target,
-				Follow:     follow,
-				Timestamps: timestamps,
-				TailLines:  tailLines,
-			}
-			req := a.client.CoreV1().Pods(a.namespace).GetLogs(name, logOpts)
-			stream, streamErr := req.Stream(ctx)
-			if streamErr != nil {
-				log.Warn().Str("context", "KubernetesAdapter").Any("pod", name).Err(streamErr).Msg("Unable to stream logs for pod")
+			stream, err := a.client.CoreV1().Pods(a.namespace).GetLogs(t.pod.Name, &corev1.PodLogOptions{
+				Container: t.container, Follow: follow, Timestamps: timestamps, TailLines: tailLines,
+			}).Stream(ctx)
+			if err != nil {
+				fail(err)
 				return
 			}
 			defer func() { _ = stream.Close() }()
-
-			// Close the stream if the context is cancelled (client disconnected).
-			go func() {
-				<-ctx.Done()
-				_ = stream.Close()
-			}()
-
-			// Build the Docker swarm details prefix the CLI requires.
-			// Format: comma-separated url-escaped key=value pairs.
-			// Parsed by logdetails.Parse which splits on comma not &.
-			// Required: com.docker.swarm.node.id, com.docker.swarm.service.id,
-			//           com.docker.swarm.task.id
-			taskID := swarmID(uid)
-			taskName := fmt.Sprintf("%s.%d.%s", deploymentName, slotNum, taskID)
-			pairs := []string{
-				url.QueryEscape("com.docker.swarm.node.id") + "=" + url.QueryEscape(nodeID),
-				url.QueryEscape("com.docker.swarm.service.id") + "=" + url.QueryEscape(svcID),
-				url.QueryEscape("com.docker.swarm.task.id") + "=" + url.QueryEscape(taskID),
-				url.QueryEscape("com.docker.swarm.task.name") + "=" + url.QueryEscape(taskName),
-			}
-			prefix := strings.Join(pairs, ",") + " "
-
-			reader := bufio.NewReader(stream)
+			stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+			defer stop()
+			reader := bufio.NewReaderSize(stream, 64<<10)
 			for {
-				if ctx.Err() != nil {
+				line, err := reader.ReadSlice('\n')
+				if err == bufio.ErrBufferFull {
+					fail(fmt.Errorf("service log line exceeds 64 KiB"))
 					return
 				}
-				text, err := reader.ReadString('\n')
-				if len(text) > 0 {
-					// Strip trailing newline - we add it back with prefix
-					text = strings.TrimRight(text, "\n")
-					line := prefix + text + "\n"
+				if len(line) > 0 {
 					mu.Lock()
-					_, _ = io.WriteString(w, line)
+					_, writeErr := io.WriteString(w, t.prefix+strings.TrimRight(string(line), "\n")+"\n")
 					mu.Unlock()
+					if writeErr != nil {
+						fail(writeErr)
+						return
+					}
 				}
 				if err != nil {
+					if err != io.EOF && ctx.Err() == nil {
+						fail(err)
+					}
 					return
 				}
 			}
-		}(podName, podUID, nodeSwarmID, slot)
+		}()
 	}
-
 	wg.Wait()
-	return nil
+	select {
+	case err := <-failures:
+		return err
+	default:
+		return ctx.Err()
+	}
 }
 
 // SwarmListTasks returns Swarm task objects for all d2k-managed services.
@@ -1449,7 +1471,10 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 	// Build a node-name -> swarm ID map so task NodeID values match what
 	// GET /nodes returns. The CLI filters out tasks whose NodeID is not in
 	// the active node list, so this must match exactly.
-	nodeSwarmIDs, _ := a.nodeNameToSwarmID(ctx)
+	nodeSwarmIDs, err := a.nodeNameToSwarmID(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	// Always work from Deployments as the source of truth for services.
 	depSelector := types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue
@@ -1461,6 +1486,9 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 	result := make([]map[string]any, 0)
 
 	for _, dep := range deps.Items {
+		if dep.UID == "" || dep.Labels[types.LabelManagedBy] != types.LabelManagedByValue || dep.DeletionTimestamp != nil {
+			continue
+		}
 		// Resolve stable service ID.
 		svcID := serviceSwarmID(dep)
 
@@ -1482,87 +1510,23 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 		if desired < 0 || desired > maxSwarmReplicas || len(result)+int(desired) > maxSwarmTasks {
 			return nil, errdefs.Conflict(fmt.Errorf("service %q exceeds supported Swarm task capacity", dep.Name))
 		}
-		// Find pods for this deployment.
-		pods, podErr := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("app=%s,%s=%s", dep.Name, types.LabelSwarmManagedBy, types.LabelSwarmManagedByValue),
-		})
-
-		if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
-			pods, podErr = a.ownedSwarmPods(ctx, dep)
-		}
-		if podErr != nil {
-			return nil, podErr
-		}
-		if len(pods.Items) > maxSwarmTasks {
-			return nil, errdefs.Conflict(fmt.Errorf("service %q has too many Pods for Swarm task readback", dep.Name))
+		podsBySlot, lifecycle, err := a.swarmTaskSlots(ctx, dep)
+		if err != nil {
+			return nil, err
 		}
 
-		// Pick a fallback node ID for synthetic tasks.
-		// Prefer a known node from the node list; fall back to the node ID
-		// of any already-running pod so synthetic tasks pass the activeNodes
-		// filter in the CLI even if the node list call failed.
+		// Choose a deterministic real node ID for a not-yet-scheduled task.
 		syntheticNodeID := ""
 		for _, id := range nodeSwarmIDs {
-			syntheticNodeID = id
-			break
-		}
-		if syntheticNodeID == "" {
-			for _, p := range pods.Items {
-				if p.Spec.NodeName != "" {
-					syntheticNodeID = swarmID(string(p.Spec.NodeName))
-					break
-				}
-			}
-		}
-
-		// Build a slot -> pod map from real pods.
-		// Sort by creation timestamp so slot assignment is stable across polls.
-		// Oldest pod = slot 1, next oldest = slot 2, etc.
-		podsBySlot := map[int32]corev1.Pod{}
-		if podErr == nil && len(pods.Items) > 0 {
-			sorted := make([]corev1.Pod, len(pods.Items))
-			copy(sorted, pods.Items)
-			sort.Slice(sorted, func(i, j int) bool {
-				if sorted[i].CreationTimestamp.Equal(&sorted[j].CreationTimestamp) {
-					return sorted[i].UID < sorted[j].UID
-				}
-				return sorted[i].CreationTimestamp.Before(&sorted[j].CreationTimestamp)
-			})
-			var slot int32
-			for _, p := range sorted {
-				if p.DeletionTimestamp != nil {
-					continue
-				}
-				slot++
-				podsBySlot[slot] = p
-			}
-		}
-
-		// Return one task per desired slot: real pod if available, synthetic otherwise.
-		var lifecycle *swarmHealthLifecycleState
-		if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
-			var err error
-			lifecycle, err = a.swarmLifecycleStateForDeployment(ctx, dep)
-			if err != nil {
-				return nil, err
-			}
-			podsBySlot = map[int32]corev1.Pod{}
-			for _, pod := range pods.Items {
-				slot := lifecycle.slotForPodUID(string(pod.UID))
-				if slot != nil && pod.DeletionTimestamp == nil {
-					podsBySlot[int32(slot.Slot)] = pod
-				}
+			if syntheticNodeID == "" || id < syntheticNodeID {
+				syntheticNodeID = id
 			}
 		}
 		for slot := int32(1); slot <= desired; slot++ {
 			if p, ok := podsBySlot[slot]; ok {
 				nodeID := nodeSwarmIDs[p.Spec.NodeName]
 				task := kubePodToSwarmTask(p, svcID, nodeID, int(slot), containerID(dep.UID))
-				if lifecycle != nil {
-					if saved := lifecycle.Slots[slotKey(int(slot))]; saved != nil && saved.CurrentTaskID != "" {
-						task["ID"] = saved.CurrentTaskID
-					}
-				}
+				task["ID"] = swarmCurrentTaskID(p, slot, lifecycle)
 				result = append(result, task)
 			} else {
 				// Hash the full UID and slot: swarmID alone truncates the slot suffix.
@@ -1633,6 +1597,57 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 	return result, nil
 }
 
+// swarmTaskSlots is shared by list, inspect and log readback. Ordinary
+// Deployments provide deterministic snapshot slots, not persistent Swarm
+// slot allocation. Gated services use their durable lifecycle assignments.
+func (a *KubernetesDockerAdapter) swarmTaskSlots(ctx context.Context, dep appsv1.Deployment) (map[int32]corev1.Pod, *swarmHealthLifecycleState, error) {
+	pods, err := a.lifecyclePods(ctx, &dep)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(pods.Items) > maxSwarmTasks {
+		return nil, nil, errdefs.Conflict(fmt.Errorf("service %q has too many Pods for Swarm task readback", dep.Name))
+	}
+	slots := map[int32]corev1.Pod{}
+	if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
+		state, err := a.swarmLifecycleStateForDeployment(ctx, dep)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, p := range pods.Items {
+			slot := state.slotForPodUID(string(p.UID))
+			if slot != nil && p.DeletionTimestamp == nil {
+				slots[int32(slot.Slot)] = p
+			}
+		}
+		return slots, state, nil
+	}
+	sort.Slice(pods.Items, func(i, j int) bool {
+		a, b := pods.Items[i], pods.Items[j]
+		if a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.UID < b.UID
+		}
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	})
+	var slot int32
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp == nil {
+			slot++
+			slots[slot] = p
+		}
+	}
+	return slots, nil, nil
+}
+
+func swarmCurrentTaskID(p corev1.Pod, slot int32, state *swarmHealthLifecycleState) string {
+	if state != nil {
+		if saved := state.Slots[slotKey(int(slot))]; saved != nil && saved.CurrentTaskID != "" {
+			return saved.CurrentTaskID
+		}
+	}
+	return swarmID(string(p.UID))
+}
+
 // nodeNameToSwarmID returns a map of Kubernetes node name to swarm-format ID.
 // Used to ensure task NodeID values match the IDs returned by GET /nodes.
 func (a *KubernetesDockerAdapter) nodeNameToSwarmID(ctx context.Context) (map[string]string, error) {
@@ -1649,32 +1664,13 @@ func (a *KubernetesDockerAdapter) nodeNameToSwarmID(ctx context.Context) (map[st
 
 // SwarmInspectTask returns a single Pod as a Swarm task.
 func (a *KubernetesDockerAdapter) SwarmInspectTask(ctx context.Context, id string) (map[string]any, error) {
-	if a.swarmHealthController {
-		tasks, err := a.SwarmListTasks(ctx, "", "")
-		if err != nil {
-			return nil, err
-		}
-		for _, task := range tasks {
-			if task["ID"] == id {
-				return task, nil
-			}
-		}
-		return nil, errdefs.NotFound(fmt.Errorf("task %q not found", id))
-	}
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
-	})
+	tasks, err := a.SwarmListTasks(ctx, "", "")
 	if err != nil {
-		return nil, fmt.Errorf("unable to list pods: %w", err)
+		return nil, err
 	}
-	for _, p := range pods.Items {
-		if swarmID(string(p.UID)) == id || string(p.UID) == id || p.Name == id {
-			// The task's service and container are those of its Deployment.
-			dep, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, p.Labels["app"], metav1.GetOptions{})
-			if err != nil {
-				return kubePodToSwarmTask(p, "", "", 0, ""), nil
-			}
-			return kubePodToSwarmTask(p, serviceSwarmID(*dep), "", 0, containerID(dep.UID)), nil
+	for _, task := range tasks {
+		if task["ID"] == id {
+			return task, nil
 		}
 	}
 	return nil, errdefs.NotFound(fmt.Errorf("task %q not found", id))
@@ -2583,6 +2579,9 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 			"PortStatus": func() map[string]any {
 				var taskPorts []any
 				for _, c := range p.Spec.Containers {
+					if c.Name != target {
+						continue
+					}
 					for _, cp := range c.Ports {
 						if cp.HostPort == 0 {
 							continue
