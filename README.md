@@ -48,7 +48,7 @@ d2k runs in one of two modes, controlled by the `D2K_SWARM_MODE` environment var
 | `-u`, `-w`, `-t`, `-i`, `-m`, `--cpus`, `--cpu-shares`, `--memory-reservation`, `--add-host`, `--read-only`, `--privileged`, `--stop-timeout` | Container and pod settings (`-u` must be numeric). A user other than root also sets `runAsNonRoot`, which Pod Security's `restricted` level requires |
 | `--cap-add`, `--cap-drop` | Container capabilities. Adding `NET_RAW` changes nothing in Docker, which grants it by default, so it is left out of the pod, unless it was dropped first (`--cap-drop ALL --cap-add NET_RAW`): Pod Security's `baseline` level refuses a pod that adds it. The container then has `NET_RAW` only if the runtime grants it by default: containerd does, CRI-O doesn't. Docker's other default capabilities are added as asked |
 | Seccomp | As Docker applies its default seccomp profile, every pod uses the runtime's default profile (`RuntimeDefault`), which Pod Security's `restricted` level requires. `--security-opt seccomp=unconfined` turns it off |
-| `--health-*`, compose `healthcheck:` | Readiness probe; `State.Health` reports starting/healthy/unhealthy. Traffic is not affected, as in Docker. A `HEALTHCHECK` defined only in the image is not seen |
+| `--health-*`, compose `healthcheck:` | Readiness probe; `State.Health` reports starting/healthy/unhealthy. Readiness can affect Kubernetes Service traffic, unlike Docker's health status alone. A `HEALTHCHECK` defined only in the image is not seen |
 | `--restart` | `always` and `unless-stopped`: the Deployment restarts the container. `no` (the default): the pod's container runs once (`restartPolicy: Never`) and exits with its exit code. `on-failure`: `restartPolicy: OnFailure`; a maximum retry count returns a warning. A pod is not rescheduled if its node fails. A restart the kubelet makes, or a new pod replacing the container's pod (deleted, drained, evicted), is reported as Docker reports a restart: `die`, `restarting` while it waits, then `start`. `docker inspect`'s `RestartCount` is the current pod's container restart count; a pod Kubernetes replaces (deleted by hand, drained, evicted) restarts that count from zero, unlike Docker's, which counts for the container's whole life |
 | Any other setting | Ignored, and named in a warning on create (`docker run` prints it) |
 
@@ -89,7 +89,7 @@ Node count, manager count, and the Swarm leader are derived from the live Kubern
 
 ### Supported
 
-**Services** — all services in a stack are translated to Kubernetes Deployments. `deploy.replicas` is honoured. Services with no explicit `deploy.replicas` default to 1 replica. Image, environment variables, port mappings, and restart policies are all translated correctly.
+**Services** — all services in a stack are translated to Kubernetes Deployments. `deploy.replicas` is honoured. Services with no explicit `deploy.replicas` default to 1 replica. Image, environment variables and supported port mappings are translated. Native Deployments use Kubernetes restart behavior; strict Swarm restart policy semantics are not available.
 
 **Ports** — `ports` mappings create a LoadBalancer Service. Both `<host>:<container>` and short-form syntax are supported.
 
@@ -113,9 +113,9 @@ Node count, manager count, and the Swarm leader are derived from the live Kubern
 
 **NFS volumes** — volumes with `driver_opts.type: nfs` are supported when the cluster has `nfs.csi.k8s.io` installed with a StorageClass whose `parameters.server` matches the `addr=` value in the compose `driver_opts.o`. d2k locates the matching StorageClass automatically and creates a `ReadWriteMany` PVC using it. If no matching StorageClass is found, the deploy is blocked with an error indicating exactly what is required. Other NFS provisioners (e.g. `nfs-subdir-external-provisioner`) are not supported for automatic matching because their server address is not stored in the StorageClass spec.
 
-**Global mode services** — `deploy.mode: global` is deployed as replicated with one replica, with a warning in d2k's log only. True DaemonSet translation is not implemented.
+**Global mode services** — `deploy.mode: global` is deployed as replicated with one replica, with a warning in the create response. True DaemonSet translation is not implemented.
 
-**Health checks** — `healthcheck:` in a service spec is not translated to a Kubernetes readiness or liveness probe.
+**Health checks** — an explicit supported service healthcheck becomes a readiness probe by default. The optional Swarm health controller instead manages a readiness gate and bounded replacement bookkeeping. Image-only healthchecks are not inherited.
 
 **Resource limits** — `deploy.resources.limits` and `deploy.resources.reservations` are translated to Kubernetes resource limits and requests.
 
@@ -173,7 +173,7 @@ docker --context d2k run -d --gpus all --name ml-job pytorch/pytorch:latest
 
 Swarm emulation limits a service to 4,096 desired replicas and a task-list response to 16,384 current/synthetic/historical tasks. Oversized native state is refused rather than partially reported. The health-controller state also has a separate ConfigMap byte limit.
 
-Global mode services (`--mode global`) are deployed as replicated with one replica; the warning is only in d2k's log. `docker service rollback` is refused with 501 because restoring the complete service state is not implemented. Service updates with a supplied version reject stale versions; ambiguous service IDs are refused. `docker node update` (drain, pause, active, labels) is refused with 403: manage nodes with kubectl. Port conflict detection across services is not enforced.
+Global mode services (`--mode global`) are deployed as replicated with one replica; the create response includes a warning. `docker service rollback` is refused with 501 because restoring the complete service state is not implemented. Service updates with a supplied version reject stale versions; ambiguous service IDs are refused. Image, environment, command, arguments, replica count and explicit healthchecks are translated. Endpoint changes require recreation; stack redeployment repairs missing owned endpoints but refuses incompatible or foreign ones. Direct updates of labels, mounts, secrets, configs, user, directory, resource limits, placement and update strategy are not supported; the recognized change requests are rejected rather than silently applied. Other unsupported Docker fields may be ignored. `docker node update` (drain, pause, active, labels) is refused with 403: manage nodes with kubectl. Port conflict detection across services is not enforced.
 
 ---
 
@@ -528,12 +528,12 @@ Additional networking features with no Kubernetes equivalent:
 - `docker stats` requires metrics-server to return real data.
 - Swarm services are scoped to a single namespace. Multi-namespace deployments require separate d2k instances.
 - `docker swarm init` and `docker swarm leave` return `501 Not Implemented`.
-- Global mode services (`--mode global`) are deployed as replicated with one replica, with a warning in d2k's log only.
+- Global mode services (`--mode global`) are deployed as replicated with one replica, with a warning in the create response.
 - NFS volumes require `nfs.csi.k8s.io` with a matching StorageClass. Other NFS provisioners are not auto-detected.
 
 ### Health lifecycle bounds
 
-Swarm health lifecycle state retains at most 512 historical tasks per service, with a 900 KiB serialized-state safety budget and reserved space for pending replacement intents. Diagnostic history may be pruned; active slot ownership, restart accounting, and destructive intents are not discarded to meet the limit. Reconciliation fails closed when the required live state cannot fit. A healthy sidecar does not make a crash-looping target container healthy. The controller does not provide strict physical Swarm slot causality for interchangeable ReplicaSet Pods, and restart delay gates readiness, not the actual process launch.
+Swarm health lifecycle state retains at most 512 historical tasks per service, with a 900 KiB serialized-state safety budget and reserved space for pending replacement intents. Diagnostic history may be pruned; active slot ownership, restart accounting, and destructive intents are not discarded to meet the limit. Reconciliation fails closed when the required live state cannot fit. A healthy sidecar does not make a crash-looping target container healthy. The controller does not provide strict physical Swarm slot causality for interchangeable ReplicaSet Pods, and restart delay gates readiness, not the actual process launch. A previously True readiness gate can remain True while the controller cannot reach the API or has stopped. Lease rechecks and object resource-version preconditions are not atomic fencing across resources. Deploy one active writer, monitor health-controller availability, and withdraw traffic independently when stale readiness is unacceptable. Ordinary Swarm task slots are deterministic snapshots, not persistent slot assignments. Service logs cover owned current desired-slot Pods, not historical or surge tasks, with a limit of 128 task streams per request and 64 KiB per log line.
 
 ### Copied-file snapshot safety
 

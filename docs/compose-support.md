@@ -35,7 +35,7 @@ works, or `docker compose up` warns or fails. None is dropped silently.
 | `stop_grace_period` | Supported | Becomes `terminationGracePeriodSeconds`. |
 | `stop_signal` | Not supported | Kubernetes always stops containers with SIGTERM. |
 | `init` | Not supported | Kubernetes has no init process injection. |
-| `healthcheck` | Partial | Becomes a readiness probe, which `docker ps` and `depends_on: service_healthy` read. `start_interval` is ignored with a warning: probes have one period. |
+| `healthcheck` | Partial | Becomes a readiness probe, which `docker ps` and `depends_on: service_healthy` read. Readiness also affects Kubernetes Service traffic. `start_interval` is ignored with a warning: probes have one period. |
 | `healthcheck.start_interval` | Partial | See `healthcheck`. |
 | `healthcheck.test_string` | Partial | See `healthcheck`. A string `test` runs under `CMD-SHELL`. |
 | `healthcheck.test_shell` | Partial | See `healthcheck`. |

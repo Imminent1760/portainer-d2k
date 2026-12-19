@@ -602,3 +602,44 @@ func TestSwarmRedeployReconcilesMissingServices(t *testing.T) {
 		t.Fatalf("endpoint conflict changed the Deployment: %v, %v", after, err)
 	}
 }
+
+// Service updates may round-trip existing endpoints but must not report a
+// successful change to a port, service name or unsupported mount.
+func TestSwarmUpdateRejectsUnsupportedEndpointAndMountChanges(t *testing.T) {
+	ctx := context.Background()
+	a, client := newTestAdapter(t)
+	_, err := a.SwarmCreateService(ctx, strings.NewReader(`{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx:old"}},"EndpointSpec":{"Ports":[{"TargetPort":80,"PublishedPort":8080}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		`{"TaskTemplate":{"ContainerSpec":{"Image":"nginx:changed"}},"EndpointSpec":{"Ports":[{"TargetPort":80,"PublishedPort":8081}]}}`,
+		`{"EndpointSpec":{"Ports":[]}}`,
+		`{"EndpointSpec":{"Mode":"dnsrr"}}`,
+		`{"Name":"renamed"}`,
+		`{"TaskTemplate":{"ContainerSpec":{"Mounts":[{"Type":"volume","Source":"data","Target":"/data"}]}}}`,
+	} {
+		if err := a.SwarmUpdateService(ctx, "web", strings.NewReader(body)); err == nil {
+			t.Fatalf("unsupported update accepted: %s", body)
+		}
+	}
+	after, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil || !reflect.DeepEqual(before.Spec, after.Spec) {
+		t.Fatalf("rejected update modified the Deployment: %v, %v", after, err)
+	}
+	if err := a.SwarmUpdateService(ctx, "web", strings.NewReader(`{"TaskTemplate":{"ContainerSpec":{"Image":"nginx:new","Command":["nginx"],"Args":["-g","daemon off;"]}},"EndpointSpec":{"Mode":"vip","Ports":[{"Protocol":"tcp","TargetPort":80,"PublishedPort":8080,"PublishMode":"ingress"}]}}`)); err != nil {
+		t.Fatal(err)
+	}
+	after, err = client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := workloadContainer("web", after.Spec.Template.Spec.Containers)
+	if c == nil || c.Image != "nginx:new" || !slices.Equal(c.Command, []string{"nginx"}) || !slices.Equal(c.Args, []string{"-g", "daemon off;"}) {
+		t.Fatalf("supported update not applied: %v", c)
+	}
+}

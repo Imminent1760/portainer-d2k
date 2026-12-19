@@ -377,7 +377,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	if spec.Mode.Global != nil {
 		// Global mode = DaemonSet. We don't translate DaemonSets - warn and
 		// treat as replicated with 1 replica so the service still comes up.
-		log.Warn().Str("context", "KubernetesAdapter").Any("service", name).Msg("Global mode service requested; d2k does not support DaemonSet translation, deploying as replicated with 1 replica")
+		warnings = append(warnings, "global mode is not supported; deploying as replicated with one replica")
 	} else if spec.Mode.Replicated != nil {
 		replicas = int32(spec.Mode.Replicated.Replicas)
 	}
@@ -1245,6 +1245,9 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		}
 		if len(version) != 0 && version[0] != uint64(max(target.Generation, 1)) {
 			return errdefs.Conflict(fmt.Errorf("service %q version is stale", id))
+		}
+		if err := a.verifySwarmServiceUpdate(ctx, target, spec); err != nil {
+			return err
 		}
 		if err := applySwarmServiceUpdate(target, spec); err != nil {
 			return err
@@ -2175,8 +2178,9 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 	}
 
 	image := d.Annotations[types.AnnotationImageRef]
-	var envSlice []string
+	var envSlice, command, args []string
 	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); c != nil {
+		command, args = c.Command, c.Args
 		if image == "" {
 			image = c.Image
 		}
@@ -2265,6 +2269,8 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 			"TaskTemplate": map[string]any{
 				"ContainerSpec": map[string]any{
 					"Image":       image,
+					"Command":     command,
+					"Args":        args,
 					"Env":         envSlice,
 					"Healthcheck": deploymentHealthConfig(d),
 				},
@@ -2901,6 +2907,112 @@ func validateSwarmServiceSpec(spec swarmServiceSpec) error {
 	}
 }
 
+// verifySwarmServiceUpdate refuses endpoint changes before mutating the
+// Deployment. Omitted fields are unchanged; an explicit empty port list
+// cannot silently remove an existing publication.
+func (a *KubernetesDockerAdapter) verifySwarmServiceUpdate(ctx context.Context, d *appsv1.Deployment, spec swarmServiceSpec) error {
+	cs := spec.TaskTemplate.ContainerSpec
+	if spec.Mode.Global != nil {
+		return errdefs.NotImplemented(fmt.Errorf("global service updates are not supported"))
+	}
+	if spec.Name != "" && spec.Name != d.Name && spec.Name != d.Annotations["d2k.portainer.io/swarm-original-name"] {
+		return errdefs.NotImplemented(fmt.Errorf("service rename is not supported"))
+	}
+	if spec.Labels != nil && !maps.Equal(spec.Labels, serviceSpecLabels(d.Labels)) {
+		return errdefs.NotImplemented(fmt.Errorf("service label updates require redeployment"))
+	}
+	if cs.Mounts != nil || cs.Secrets != nil || cs.Configs != nil || cs.User != "" ||
+		cs.Dir != "" || len(spec.TaskTemplate.Placement.Constraints) != 0 ||
+		spec.TaskTemplate.Resources.Limits.NanoCPUs != 0 || spec.TaskTemplate.Resources.Limits.MemoryBytes != 0 ||
+		spec.TaskTemplate.Resources.Reservations.NanoCPUs != 0 || spec.TaskTemplate.Resources.Reservations.MemoryBytes != 0 ||
+		spec.UpdateConfig.Parallelism != 0 || spec.UpdateConfig.Order != "" {
+		return errdefs.NotImplemented(fmt.Errorf("mount, credential, user, directory, resource, placement and update-strategy changes require redeployment"))
+	}
+
+	currentMode := "vip"
+	if d.Annotations[types.AnnotationEndpointMode] == "dnsrr" {
+		currentMode = "dnsrr"
+	}
+	requestedMode := strings.ToLower(spec.EndpointSpec.Mode)
+	if requestedMode != "" && requestedMode != "vip" && requestedMode != "dnsrr" {
+		return errdefs.InvalidParameter(fmt.Errorf("unsupported endpoint mode %q", requestedMode))
+	}
+	for _, p := range spec.EndpointSpec.Ports {
+		if strings.EqualFold(p.PublishMode, "host") {
+			requestedMode = "dnsrr"
+		}
+	}
+	if requestedMode != "" && requestedMode != currentMode {
+		return errdefs.Conflict(fmt.Errorf("changing endpoint mode requires service recreation"))
+	}
+	if spec.EndpointSpec.Ports == nil {
+		return nil
+	}
+
+	type portKey struct {
+		protocol string
+		target   int
+		host     int
+	}
+	requested := map[portKey]int{}
+	current := map[portKey]int{}
+	for _, p := range spec.EndpointSpec.Ports {
+		proto := strings.ToLower(p.Protocol)
+		if proto == "" {
+			proto = "tcp"
+		}
+		mode := strings.ToLower(p.PublishMode)
+		if mode == "" {
+			mode = "ingress"
+		}
+		if (proto != "tcp" && proto != "udp") || p.TargetPort < 1 || p.TargetPort > 65535 ||
+			p.PublishedPort < 1 || p.PublishedPort > 65535 ||
+			(currentMode == "dnsrr" && mode != "host") || (currentMode == "vip" && mode != "ingress") {
+			return errdefs.InvalidParameter(fmt.Errorf("unsupported service update port mapping"))
+		}
+		requested[portKey{proto, p.TargetPort, p.PublishedPort}]++
+	}
+	if currentMode == "dnsrr" {
+		c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers)
+		if c == nil {
+			return errdefs.Conflict(fmt.Errorf("service has no unambiguous application container"))
+		}
+		for _, p := range c.Ports {
+			if p.HostPort != 0 {
+				proto := strings.ToLower(string(p.Protocol))
+				if proto == "" {
+					proto = "tcp"
+				}
+				current[portKey{proto, int(p.ContainerPort), int(p.HostPort)}]++
+			}
+		}
+	} else {
+		svc, err := a.client.CoreV1().Services(a.namespace).Get(ctx, serviceName(d.Name)+"-lb", metav1.GetOptions{})
+		if err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+		if err == nil {
+			if !serviceBoundToDeployment(svc, d) || svc.Spec.Type != corev1.ServiceTypeLoadBalancer || svc.DeletionTimestamp != nil {
+				return errdefs.Conflict(fmt.Errorf("service publication is not owned or compatible"))
+			}
+			for _, p := range svc.Spec.Ports {
+				if p.TargetPort.Type != intstr.Int {
+					return errdefs.Conflict(fmt.Errorf("service publication target is not a numeric port"))
+				}
+				proto := strings.ToLower(string(p.Protocol))
+				if proto == "" {
+					proto = "tcp"
+				}
+				current[portKey{proto, int(p.TargetPort.IntVal), int(p.Port)}]++
+			}
+		}
+	}
+	if !maps.Equal(current, requested) {
+		return errdefs.Conflict(fmt.Errorf("changing published ports requires service recreation"))
+	}
+	return nil
+}
+
 // applySwarmServiceUpdate is replayed against the latest resource version,
 // never against a snapshot of an earlier service generation.
 func applySwarmServiceUpdate(target *appsv1.Deployment, spec swarmServiceSpec) error {
@@ -2912,6 +3024,12 @@ func applySwarmServiceUpdate(target *appsv1.Deployment, spec swarmServiceSpec) e
 		target.Annotations = map[string]string{}
 	}
 	cs := spec.TaskTemplate.ContainerSpec
+	if cs.Command != nil {
+		c.Command = cs.Command
+	}
+	if cs.Args != nil {
+		c.Args = cs.Args
+	}
 	if cs.Image != "" {
 		c.Image = cs.Image
 		target.Annotations[types.AnnotationImageRef] = cs.Image
