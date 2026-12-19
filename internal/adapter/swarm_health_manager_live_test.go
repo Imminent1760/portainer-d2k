@@ -57,6 +57,43 @@ func TestLiveManagerExecHealthGateAndInvalidMetadata(t *testing.T) {
 		}
 		return false, nil
 	})
+	// Verify real EndpointSlice readiness, not only d2k's in-memory result.
+	endpointReady := func() (bool, error) {
+		slices, err := a.client.DiscoveryV1().EndpointSlices(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: "kubernetes.io/service-name=probe"})
+		if err != nil {
+			return false, err
+		}
+		for _, slice := range slices.Items {
+			for _, endpoint := range slice.Endpoints {
+				if endpoint.TargetRef != nil && endpoint.TargetRef.UID == original.UID && endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}
+	waitForLiveCondition(t, "original task is a ready Service endpoint", endpointReady)
+	a.StopHealthManager()
+	waitForLiveCondition(t, "graceful manager stop withdraws the original readiness gate and endpoint", func() (bool, error) {
+		pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, original.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		ready, err := endpointReady()
+		return err == nil && pod.UID == original.UID && !podHealthConditionReady(*pod) && !ready, err
+	})
+	if err := a.StartHealthManager(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForLiveCondition(t, "fresh controller probe reopens original endpoint", func() (bool, error) {
+		pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, original.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		ready, err := endpointReady()
+		health := a.healthStateForPod(*pod)
+		return err == nil && pod.UID == original.UID && podHealthConditionReady(*pod) && ready && health != nil && health.Status == dockcontainer.Healthy, err
+	})
 	deployment, err := api.Get(ctx, "probe", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)

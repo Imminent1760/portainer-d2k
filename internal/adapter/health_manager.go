@@ -141,15 +141,29 @@ func (a *KubernetesDockerAdapter) StartHealthManager(parent context.Context) err
 	if err := a.acquireHealthManagerLease(leaseCtx); err != nil {
 		return err
 	}
-	// Reset persisted readiness from a previous process before accepting API
-	// traffic. A fresh monitor must establish a fresh positive result.
-	if err := a.resetSwarmHealthGates(parent); err != nil {
-		a.releaseHealthManagerLease(leaseCtx)
+	// Renew throughout startup: resetting many Pods may exceed one Lease period.
+	ctx, cancel := context.WithCancel(parent)
+	a.healthLeaseDone = make(chan struct{})
+	go func() {
+		defer close(a.healthLeaseDone)
+		a.runHealthManagerLease(ctx, cancel)
+	}()
+	resetCtx, resetCancel := context.WithTimeout(ctx, 30*time.Second)
+	err := a.resetSwarmHealthGates(resetCtx)
+	if err == nil {
+		err = resetCtx.Err()
+	}
+	resetCancel()
+	if err != nil {
+		cancel()
+		<-a.healthLeaseDone
+		releaseCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		a.releaseHealthManagerLease(releaseCtx)
 		return err
 	}
 
 	a.healthMu.Lock()
-	ctx, cancel := context.WithCancel(parent)
 	a.healthCancel = cancel
 	if a.healthStates == nil {
 		a.healthStates = map[string]*dockerHealthState{}
@@ -163,11 +177,6 @@ func (a *KubernetesDockerAdapter) StartHealthManager(parent context.Context) err
 	a.healthMu.Unlock()
 
 	a.healthLoopDone = make(chan struct{})
-	a.healthLeaseDone = make(chan struct{})
-	go func() {
-		defer close(a.healthLeaseDone)
-		a.runHealthManagerLease(ctx, cancel)
-	}()
 	go func() {
 		defer close(a.healthLoopDone)
 		a.runHealthManager(ctx)
@@ -194,9 +203,18 @@ func (a *KubernetesDockerAdapter) StopHealthManager() {
 	a.healthMonitors = nil
 	a.healthCurrent = nil
 	a.healthMu.Unlock()
-	ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
-	defer done()
-	a.releaseHealthManagerLease(ctx)
+	// No monitor may reopen a gate now. Withdraw readiness before releasing
+	// a still-owned Lease; never clear a successor's health conditions.
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := a.renewHealthManagerLease(ctx); err != nil {
+		log.Warn().Err(err).Msg("Unable to renew health lease for shutdown readiness withdrawal")
+	} else if err := a.resetSwarmHealthGates(ctx); err != nil {
+		log.Warn().Err(err).Msg("Unable to withdraw all health readiness gates during shutdown")
+	}
+	done()
+	releaseCtx, releaseDone := context.WithTimeout(context.Background(), 5*time.Second)
+	defer releaseDone()
+	a.releaseHealthManagerLease(releaseCtx)
 }
 
 func (a *KubernetesDockerAdapter) runHealthManager(ctx context.Context) {
@@ -906,27 +924,31 @@ func (a *KubernetesDockerAdapter) withdrawSwarmHealthGates(ctx context.Context, 
 }
 
 func (a *KubernetesDockerAdapter) resetSwarmHealthGates(ctx context.Context) error {
-	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: types.LabelManagedBy + "=" + types.LabelManagedByValue,
+	})
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, d := range deps.Items {
-		if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 			continue
 		}
 		pods, err := a.ownedSwarmPods(ctx, d)
 		if err != nil {
-			return err
+			failures = append(failures, err)
+			continue
 		}
 		for _, pod := range pods.Items {
 			if swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
 				if err := a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "HealthStarting", "waiting for new controller health result"); err != nil {
-					return err
+					failures = append(failures, err)
 				}
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // ValidateSwarmHealthMode prevents silent removal of a controller that still
