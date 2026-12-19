@@ -196,6 +196,7 @@ spec:
     metadata:
       labels:
         app: d2k
+        d2k.portainer.io/component: daemon
     spec:
       serviceAccountName: d2k
       securityContext:
@@ -317,6 +318,7 @@ metadata:
 spec:
   selector:
     app: d2k
+    d2k.portainer.io/component: daemon
   ports:
     - name: docker-api
       port: 2376
@@ -336,6 +338,12 @@ spec:
   podSelector:
     matchLabels:
       app: d2k
+      d2k.portainer.io/component: daemon
+    # Do not overlap the Docker-workload policy boundary.
+    matchExpressions:
+      - key: d2k.portainer.io/managed-by
+        operator: NotIn
+        values: ["d2k"]
   policyTypes:
     - Ingress
   ingress:

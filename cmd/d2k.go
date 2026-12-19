@@ -57,7 +57,7 @@ func main() {
 		}
 		exitUsage()
 	}
-	serve()
+	serve(false)
 }
 
 func sleep(seconds string) {
@@ -98,7 +98,9 @@ Keep %[1]s/ca.key private; it can sign certificates d2k trusts.
 `, *out)
 }
 
-func serve() {
+// Only the live test executable can pass allowIsolation=true; the shipped
+// command retains its qualification guard.
+func serve(allowIsolation bool) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -130,7 +132,23 @@ func serve() {
 	// before Swarm integration, ownership fencing and live CNI acceptance are
 	// complete. Keep the flat-mode default usable while the port is reviewed.
 	if cfg.NetworkIsolation {
-		log.Fatal().Str("context", "Startup").Msg("network isolation forward-port is not yet qualified; refusing to serve an unenforced endpoint")
+		if !allowIsolation {
+			log.Fatal().Str("context", "Startup").Msg("network isolation forward-port is not yet qualified; refusing to serve an unenforced endpoint")
+		}
+		if err := a.InitializeNetworkIsolation(ctx); err != nil {
+			log.Fatal().Err(err).Msg("Unable to initialize network isolation")
+		}
+		defer a.StopNetworkIsolation()
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-a.NetworkIsolationDone():
+				if ctx.Err() == nil {
+					log.Error().Msg("Network isolation controller stopped; withdrawing API")
+					stop()
+				}
+			}
+		}()
 	}
 
 	// Containers and volumes an earlier d2k release created: record what
@@ -218,6 +236,9 @@ func serve() {
 				}
 			}
 		}()
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	handler := router.New(a, cfg.Namespace, cfg.SwarmMode)
 	err = server.Run(ctx, serverCfg, handler)

@@ -12,6 +12,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/yaml"
 )
 
@@ -128,7 +130,7 @@ func TestPrivateSingleWriterInstall(t *testing.T) {
 				t.Fatal(err)
 			}
 			services++
-			if svc.Name != d.Name || svc.Namespace != d.Namespace || svc.Spec.Type != corev1.ServiceTypeClusterIP || len(svc.Spec.ExternalIPs) != 0 || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2376 || svc.Spec.Ports[0].NodePort != 0 || svc.Spec.Selector["app"] != "d2k" {
+			if svc.Name != d.Name || svc.Namespace != d.Namespace || svc.Spec.Type != corev1.ServiceTypeClusterIP || len(svc.Spec.ExternalIPs) != 0 || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2376 || svc.Spec.Ports[0].NodePort != 0 || svc.Spec.Selector["app"] != "d2k" || svc.Spec.Selector["d2k.portainer.io/component"] != "daemon" || !labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(d.Spec.Template.Labels)) {
 				t.Fatal("the shipped API Service must be private and select the TLS daemon")
 			}
 		case "NetworkPolicy":
@@ -140,6 +142,10 @@ func TestPrivateSingleWriterInstall(t *testing.T) {
 			p := policy.Spec
 			if policy.Namespace != d.Namespace || p.PodSelector.MatchLabels["app"] != "d2k" || !slices.Equal(p.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}) || len(p.Ingress) != 1 {
 				t.Fatal("expected ingress-only protection of daemon Pods")
+			}
+			selector, err := metav1.LabelSelectorAsSelector(&p.PodSelector)
+			if err != nil || !selector.Matches(labels.Set(d.Spec.Template.Labels)) || selector.Matches(labels.Set{"app": "d2k", "d2k.portainer.io/component": "daemon", "d2k.portainer.io/managed-by": "d2k"}) {
+				t.Fatal("API policy must select the daemon and explicitly exclude managed workloads")
 			}
 			rule := p.Ingress[0]
 			if len(rule.From) != 1 || len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 2376 || rule.Ports[0].Protocol == nil || *rule.Ports[0].Protocol != corev1.ProtocolTCP {

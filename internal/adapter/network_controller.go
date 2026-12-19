@@ -378,6 +378,15 @@ func (a *KubernetesDockerAdapter) RunNetworkIsolation(ctx context.Context) {
 	}
 }
 
+// NetworkIsolationDone closes when the controller can no longer maintain its policy state.
+// Call after successful initialization.
+func (a *KubernetesDockerAdapter) NetworkIsolationDone() <-chan struct{} {
+	if a.isolation == nil {
+		return nil
+	}
+	return a.isolation.runDone
+}
+
 func (a *KubernetesDockerAdapter) NetworkIsolationEnabled() bool {
 	return a.isolation != nil
 }

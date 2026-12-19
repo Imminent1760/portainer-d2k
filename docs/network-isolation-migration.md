@@ -43,3 +43,5 @@ Flat-mode startup refuses this marker, remaining isolation workload identities
 or legacy isolation ConfigMaps. Do not remove the marker to bypass the guard.
 Offline retirement must first restore compatible metadata and explicitly retire
 old policies and legacy state using a reviewed backup and current resource versions.
+
+The live qualification workflow builds a **test-only Go test executable** that exercises the normal serving lifecycle with initialization, reconciliation and controller-loss shutdown enabled. It uses the actual ServiceAccount, TLS, Cilium and Docker API in a disposable namespace. This is not the production binary and cannot qualify or activate production isolation on its own. The ordinary executable still refuses isolation until all required gates are established. The daemon ingress policy explicitly excludes managed workload Pods, so it does not overlap the workload-policy boundary.

@@ -9,12 +9,12 @@ CONTEXT=kind-$CLUSTER
 WORKDIR=$(mktemp -d)
 pass=0 fail=0
 namespaces=() forwards=() connected=()
+connect_pid=
 
 check() {
 	local name=$1
 	shift
-	reconnect
-	if "$@" >/dev/null 2>&1; then
+	if reconnect && "$@" >/dev/null 2>&1; then
 		echo "PASS   $name"
 		pass=$((pass + 1))
 	else
@@ -68,33 +68,39 @@ install() {
 # is given, and wait until it answers.
 connect() {
 	connected=("$@")
-	pkill -f "port-forward svc/d2k $3:" 2>/dev/null
-	kubectl --context "$CONTEXT" -n "$1" port-forward svc/d2k "$3:$2" >/dev/null 2>&1 &
-	forwards+=($!)
-	export DOCKER_HOST=tcp://localhost:$3
+	if [ -n "$connect_pid" ]; then
+		kill "$connect_pid" 2>/dev/null || true
+		wait "$connect_pid" 2>/dev/null || true
+	fi
+	kubectl --context "$CONTEXT" -n "$1" port-forward --address 127.0.0.1 svc/d2k "$3:$2" >"$WORKDIR/api-forward.log" 2>&1 &
+	connect_pid=$!
+	forwards+=("$connect_pid")
+	export DOCKER_HOST=tcp://127.0.0.1:$3
+	unset DOCKER_CONTEXT
 	if [ -n "${4:-}" ]; then
 		export DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH=$4
 	else
 		unset DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 	fi
 	for _ in $(seq 30); do
-		docker version >/dev/null 2>&1 && return 0
+		perl -e 'alarm shift; exec @ARGV' 5 docker version >/dev/null 2>&1 && return 0
 		sleep 1
 	done
+	tail -n 20 "$WORKDIR/api-forward.log" >&2 || true
 	return 1
 }
 
 # reconnect: kubectl port-forward drops now and then; set up the last
 # connection again if d2k doesn't answer through it.
 reconnect() {
-	[ ${#connected[@]} -gt 0 ] && ! docker version >/dev/null 2>&1 && connect "${connected[@]}"
-	return 0
+	if [ ${#connected[@]} -gt 0 ] && ! perl -e 'alarm shift; exec @ARGV' 5 docker version >/dev/null 2>&1; then
+		connect "${connected[@]}"
+	fi
 }
 
 # dk: docker, reconnecting first if needed (for setup steps).
 dk() {
-	reconnect
-	docker "$@"
+	reconnect && docker "$@"
 }
 
 # client_cert <namespace>: the client certificate d2k created, as README
