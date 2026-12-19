@@ -1094,7 +1094,7 @@ func TestRemoveKillsThePodAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-abc-xyz", Namespace: testNamespace, UID: "owned-pod",
-				Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue},
+				Labels:          map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue},
 				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}}
 			if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
