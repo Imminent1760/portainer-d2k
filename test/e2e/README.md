@@ -114,3 +114,5 @@ created (`d2k.portainer.io/managed-by=d2k`) before and after the run.
 ## Exact-commit acceptance
 
 `forward-port-compatibility.yml` runs these suites in disposable Kind clusters: Docker Engine and CLI commands, restart recovery, Pod Security, Compose commands/specification, all thirteen application fixtures, Portainer API integration, install lifecycle and upgrade from the pinned upstream integration base. Its result is required by the release workflow for the exact release SHA. Known gaps remain explicit in the scripts and are not evidence of support. This gate does not cover all historical release versions, other storage classes, or enforced workload network isolation; see the separate Cilium gate.
+
+CI runs the client suites against private ClusterIP fixtures (`D2K_E2E_PRIVATE=1`) using loopback-only supervised Kubernetes port-forwards. An authenticated `_ping` and bounded Docker version request must succeed on both modes before a suite runs. The forwarding process is reestablished after Pod replacement; Cilium tests separately exercise the actual in-cluster ingress policy. The manual NodePort fixture remains available for explicit exposure testing.

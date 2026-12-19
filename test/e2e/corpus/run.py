@@ -345,14 +345,18 @@ def run_app(app):
     try:
         run_app_body(app, r, dir_, project)
     except subprocess.TimeoutExpired as e:
-        r.step(f"timed out: {e.cmd}", False, str(e))
+        output = (e.stderr or b"") + (e.stdout or b"")
+        r.step(f"timed out: {e.cmd}", False, f"{e}\n{output[-2000:].decode('utf-8', 'replace')}")
     except Exception as e:
         r.step(f"crashed: {type(e).__name__}", False, str(e))
     finally:
-        cleanup = sh(*COMPOSE, "-p", project, "down", "-v", "-t", "5",
-                     cwd=dir_, env=dict(ENV, **app.get("env", {})), timeout=90)
-        if cleanup.returncode != 0:
-            print(f"         cleanup down -v failed: {cleanup.stderr.strip()[-400:]}")
+        try:
+            cleanup = sh(*COMPOSE, "-p", project, "down", "-v", "-t", "5",
+                         cwd=dir_, env=dict(ENV, **app.get("env", {})), timeout=90)
+            if cleanup.returncode != 0:
+                r.step("cleanup down -v", False, cleanup.stderr.strip()[-400:])
+        except subprocess.TimeoutExpired as e:
+            r.step("cleanup down -v timed out", False, str(e))
     return r
 
 

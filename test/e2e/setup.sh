@@ -40,9 +40,13 @@ render() {
       -e "s#image: portainer/d2k:latest#image: $IMAGE#" \
       -e "s/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/" \
       -e "s/value: \"false\"   # set to \"true\"/value: \"$2\"   # set to \"true\"/" \
-      -e "s/^      targetPort: 2376$/      targetPort: 2376\n      nodePort: $3/" \
-      -e "s/^  type: ClusterIP$/  type: NodePort/" \
-      "$ROOT/deploy/kubernetes.yaml"
+      "$ROOT/deploy/kubernetes.yaml" |
+    if [[ "${D2K_E2E_PRIVATE:-0}" == 1 ]]; then
+      cat
+    else
+      sed -e "s/^      targetPort: 2376$/      targetPort: 2376\n      nodePort: $3/" \
+          -e "s/^  type: ClusterIP$/  type: NodePort/"
+    fi
 }
 
 deploy() {

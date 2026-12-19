@@ -39,7 +39,7 @@ func validateLegacyServiceBinding(svc *corev1.Service, d *appsv1.Deployment) err
 		d.Namespace != svc.Namespace || d.DeletionTimestamp != nil || svc.DeletionTimestamp != nil ||
 		d.CreationTimestamp.IsZero() || svc.CreationTimestamp.IsZero() || svc.CreationTimestamp.Before(&d.CreationTimestamp) ||
 		len(svc.OwnerReferences) != 0 {
-		return fmt.Errorf("Service or Deployment has ambiguous, stale or already-bound identity")
+		return fmt.Errorf("service or Deployment has ambiguous, stale or already-bound identity")
 	}
 	for _, labels := range []map[string]string{d.Labels, d.Spec.Template.Labels, svc.Labels} {
 		if labels[types.LabelManagedBy] != types.LabelManagedByValue || labels["app"] != d.Name || labels[isolationMemberLabel] != "" {
@@ -48,7 +48,7 @@ func validateLegacyServiceBinding(svc *corev1.Service, d *appsv1.Deployment) err
 	}
 	if !maps.Equal(svc.Spec.Selector, map[string]string{"app": d.Name}) &&
 		!maps.Equal(svc.Spec.Selector, map[string]string{"app": d.Name, types.LabelManagedBy: types.LabelManagedByValue}) {
-		return fmt.Errorf("Service has an unexpected legacy selector")
+		return fmt.Errorf("service has an unexpected legacy selector")
 	}
 	if svc.Spec.ExternalName != "" || len(svc.Spec.ExternalIPs) != 0 {
 		return fmt.Errorf("external routing requires separate operator review")
@@ -147,7 +147,7 @@ func (a *KubernetesDockerAdapter) planLegacyServiceBinding(ctx context.Context, 
 			return plan, nil, err
 		}
 		if !owned || pod.UID == "" {
-			return plan, nil, fmt.Errorf("Pod %q makes the legacy selector ambiguous", pod.Name)
+			return plan, nil, fmt.Errorf("pod %q makes the legacy selector ambiguous", pod.Name)
 		}
 	}
 	plan = LegacyServiceBindingPlan{
@@ -176,7 +176,7 @@ func (a *KubernetesDockerAdapter) ApplyLegacyServiceBinding(ctx context.Context,
 		return err
 	}
 	if confirm == "" || confirm != plan.Digest {
-		return fmt.Errorf("Service binding plan changed; review a fresh preview")
+		return fmt.Errorf("service binding plan changed; review a fresh preview")
 	}
 	_, err = a.client.CoreV1().Services(a.namespace).Update(ctx, svc, metav1.UpdateOptions{})
 	return err

@@ -79,7 +79,7 @@ type lifetimeConn struct {
 func (c *lifetimeConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if err := c.Conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+	if err := c.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		_ = c.Close()
 		return 0, err
 	}

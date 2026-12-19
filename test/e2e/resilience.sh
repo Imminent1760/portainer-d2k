@@ -93,7 +93,11 @@ EOF
   # Recreate deliberately permits an API outage; repeat the same declarative
   # request after recovery rather than treating a transport error as success.
   wait $up || true
-  k -n d2k rollout status deployment/d2k --timeout=120s >/dev/null &&
+  k -n d2k rollout status deployment/d2k --timeout=120s >/dev/null || exit 1
+  for _ in $(seq 30); do
+    if docker version >/dev/null 2>&1; then break; fi
+    sleep 2
+  done
   ( cd "$proj" && docker compose -p e2e-resilience up -d --quiet-pull ) >/dev/null || exit 1
   both_running() {
     [ "$(docker inspect -f {{.State.Status}} e2e-resilience-web-1 2>/dev/null)" = running ] &&

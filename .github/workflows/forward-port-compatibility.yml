@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Superseded integration revisions cannot qualify the latest release SHA.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   compatibility:
     name: compatibility (${{ matrix.suite }})
@@ -31,54 +36,61 @@ jobs:
           version: v0.31.0
           node_image: kindest/node:v1.35.0
           cluster_name: d2k
-          config: .github/ci/kind-compatibility.yaml
           wait: 180s
-      - name: Build the exact candidate and record client versions
-        id: setup
+      - name: Record exact candidate and client versions
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           docker version
           docker compose version
           kubectl version
-          bash test/e2e/setup.sh
+      - name: Build the private daemon fixtures
+        id: setup
+        if: matrix.suite != 'portainer' && matrix.suite != 'upgrade'
+        env:
+          D2K_E2E_PRIVATE: "1"
+        run: bash test/e2e/setup.sh
       - name: Docker Engine integration
         if: matrix.suite == 'cli'
-        run: bash test/e2e/run.sh
+        run: bash test/e2e/with-api-forwards.sh bash test/e2e/run.sh
       - name: Docker CLI command coverage
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/cli-commands.sh
+        run: bash test/e2e/with-api-forwards.sh bash test/e2e/cli-commands.sh
       - name: Daemon restart recovery
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/resilience.sh
+        run: bash test/e2e/with-api-forwards.sh bash test/e2e/resilience.sh
       - name: Pod Security compatibility
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'cli' }}
-        run: bash test/e2e/pod-security.sh
+        run: bash test/e2e/with-api-forwards.sh bash test/e2e/pod-security.sh
       - name: Docker Compose command coverage
         if: matrix.suite == 'compose'
-        run: bash test/e2e/compose_commands.sh
+        run: bash test/e2e/with-api-forwards.sh bash test/e2e/compose_commands.sh
       - name: Compose Specification fixtures
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'compose' }}
-        run: python3 test/e2e/compose_spec.py
+        run: bash test/e2e/with-api-forwards.sh python3 test/e2e/compose_spec.py
       - name: Real application corpus (part one)
         if: matrix.suite == 'corpus-a'
-        run: python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
+        run: bash test/e2e/with-api-forwards.sh python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
       - name: Real application corpus (part two)
         if: matrix.suite == 'corpus-b'
-        run: python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
+        run: bash test/e2e/with-api-forwards.sh python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
       - name: Actual Portainer API integration
         if: matrix.suite == 'portainer'
         run: |
           set -euo pipefail
-          docker pull portainer/portainer-ce:lts
+          docker pull --platform linux/amd64 portainer/portainer-ce:lts
           docker image inspect portainer/portainer-ce:lts --format '{{json .RepoDigests}}'
-          kind load docker-image portainer/portainer-ce:lts --name d2k
+          docker image save --platform linux/amd64 portainer/portainer-ce:lts -o "$RUNNER_TEMP/portainer.tar"
+          for node in $(kind get nodes --name d2k); do
+            docker exec --privileged -i "$node" ctr --namespace=k8s.io images import --platform linux/amd64 --digests --snapshotter=overlayfs - < "$RUNNER_TEMP/portainer.tar"
+          done
+          rm "$RUNNER_TEMP/portainer.tar"
           bash test/e2e/portainer.sh
       - name: Installation lifecycle
         if: matrix.suite == 'upgrade'
         run: bash test/e2e/install-lifecycle.sh
       - name: Upgrade from the pinned upstream integration base
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.suite == 'upgrade' }}
+        if: ${{ !cancelled() && matrix.suite == 'upgrade' }}
         env:
           FROM: 61ae9621b3cebcd76fc4e49d1be07fca722a6e02
         run: bash test/e2e/upgrade.sh
@@ -87,4 +99,7 @@ jobs:
         run: |
           kubectl get pods -A -o wide || true
           kubectl get deploy,svc,pvc -A || true
+          for ns in d2k d2k-swarm; do
+            kubectl -n "$ns" logs deployment/d2k --tail=200 || true
+          done
           kubectl get events -A --sort-by=.lastTimestamp | tail -n 100 || true

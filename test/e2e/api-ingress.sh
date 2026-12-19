@@ -154,7 +154,9 @@ native_guard() {
   api_status POST /containers/native-guard/start 404
   api_status DELETE '/containers/native-guard?force=true' 404
   api_status GET /volumes/native-guard 404
-  api_status DELETE '/volumes/native-guard?force=true' 404
+  api_status DELETE /volumes/native-guard 404
+  # Docker force-remove is idempotent for a volume invisible to this daemon.
+  api_status DELETE '/volumes/native-guard?force=true' 204
   snapshot_native >"$WORKDIR/native-after.json"
   cmp "$WORKDIR/native-before.json" "$WORKDIR/native-after.json"
 }
