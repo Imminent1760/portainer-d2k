@@ -212,10 +212,12 @@ func TestSwarmCreateServiceDNSNameCollision(t *testing.T) {
 func TestSwarmCreateServiceSecretMustBeManaged(t *testing.T) {
 	const body = `{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx:1.27","Secrets":[{"SecretName":"%s","File":{"Name":"secret"}}]}}}`
 
+	managed := &corev1.Secret{ObjectMeta: swarmObjectMeta("app-db-password", "55555555-0000-0000-0000-000000000000", "app")}
+	managed.Annotations["d2k.portainer.io/swarm-name"] = "app_db_password"
 	a, client := newTestAdapter(t,
 		// d2k's own serving certificate: never mountable through the Docker API.
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "d2k-tls", Namespace: testNamespace}},
-		&corev1.Secret{ObjectMeta: swarmObjectMeta("app-db-password", "55555555-0000-0000-0000-000000000000", "app")},
+		managed,
 	)
 
 	_, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "d2k-tls")))
@@ -226,7 +228,7 @@ func TestSwarmCreateServiceSecretMustBeManaged(t *testing.T) {
 		t.Fatal("Deployment was created for a service mounting an unmanaged secret")
 	}
 
-	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app-db-password"))); err != nil {
+	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app_db_password"))); err != nil {
 		t.Fatalf("SwarmCreateService() with managed secret error: %v", err)
 	}
 }
@@ -234,10 +236,12 @@ func TestSwarmCreateServiceSecretMustBeManaged(t *testing.T) {
 func TestSwarmCreateServiceConfigMustBeManaged(t *testing.T) {
 	const body = `{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx:1.27","Configs":[{"ConfigName":"%s","File":{"Name":"config"}}]}}}`
 
+	managed := &corev1.ConfigMap{ObjectMeta: swarmObjectMeta("app-nginx-conf", "66666666-0000-0000-0000-000000000000", "app")}
+	managed.Annotations["d2k.portainer.io/swarm-name"] = "app_nginx_conf"
 	a, client := newTestAdapter(t,
 		// An admin's ConfigMap in d2k's namespace: not a Swarm config.
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: testNamespace}, Data: map[string]string{"settings": "theirs"}},
-		&corev1.ConfigMap{ObjectMeta: swarmObjectMeta("app-nginx-conf", "66666666-0000-0000-0000-000000000000", "app")},
+		managed,
 	)
 
 	_, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "settings")))
@@ -248,7 +252,7 @@ func TestSwarmCreateServiceConfigMustBeManaged(t *testing.T) {
 		t.Fatal("Deployment was created for a service mounting an unmanaged config")
 	}
 
-	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app-nginx-conf"))); err != nil {
+	if _, err := a.SwarmCreateService(context.Background(), strings.NewReader(fmt.Sprintf(body, "app_nginx_conf"))); err != nil {
 		t.Fatalf("SwarmCreateService() with managed config error: %v", err)
 	}
 }

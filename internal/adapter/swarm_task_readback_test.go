@@ -93,6 +93,7 @@ func TestSwarmSyntheticTasksHaveDistinctIDs(t *testing.T) {
 func TestSwarmTaskCapacityRejectsNativeOversizedState(t *testing.T) {
 	ctx := context.Background()
 	dep := testSwarmDeployment("web", maxSwarmReplicas+1)
+	dep.Namespace = testNamespace
 	a, _ := newTestAdapter(t, &dep)
 	if _, err := a.SwarmListTasks(ctx, "", ""); err == nil {
 		t.Fatal("oversized native replica count accepted")
