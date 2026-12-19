@@ -106,7 +106,7 @@ func TestWaitUntilStartedSeesARunThatEnded(t *testing.T) {
 		}
 		for _, p := range pods.Items {
 			p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
-				Name: p.Spec.Containers[0].Name,
+				Name:  p.Spec.Containers[0].Name,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 			}}}
 			if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -214,7 +214,7 @@ func TestAttachSendsTheOutputOfARunThatEnded(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
-		Name: p.Spec.Containers[0].Name,
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -271,7 +271,7 @@ func TestAttachSendsTheOutputOfARemovedRun(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
-		Name: p.Spec.Containers[0].Name,
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -311,7 +311,7 @@ func TestWaitUntilStartedWhileTheNewRunHasNoPod(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
-		Name: p.Spec.Containers[0].Name,
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3, StartedAt: metav1.Now(), FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -364,7 +364,7 @@ func TestStdinAttachSendsTheOutputOfARunThatEndedFirst(t *testing.T) {
 		for _, p := range obj.(*corev1.PodList).Items {
 			if p.Status.Phase == corev1.PodRunning {
 				p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
-					Name: p.Spec.Containers[0].Name,
+					Name:  p.Spec.Containers[0].Name,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, StartedAt: metav1.Now(), FinishedAt: metav1.Now()}},
 				}}}
 				_ = client.Tracker().Update(podsGVR, &p, "d2k")
@@ -396,7 +396,7 @@ func TestStdinAttachSendsTheOutputOfARunThatEndedFirst(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
-		Name: p.Spec.Containers[0].Name,
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
