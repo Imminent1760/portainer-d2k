@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -74,7 +75,15 @@ func (a *KubernetesDockerAdapter) isolatedPodOwnedBy(ctx context.Context, d *app
 	if a.isolation == nil {
 		return true, nil
 	}
-	if p.Labels[types.LabelManagedBy] != types.LabelManagedByValue || p.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] {
+	return a.podOwnedByDeployment(ctx, d, p)
+}
+
+// Labels select candidates; controller UIDs establish their workload identity.
+func (a *KubernetesDockerAdapter) podOwnedByDeployment(ctx context.Context, d *appsv1.Deployment, p corev1.Pod) (bool, error) {
+	if d.UID == "" || p.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+		return false, nil
+	}
+	if a.isolation != nil && (d.Labels[isolationMemberLabel] == "" || p.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel]) {
 		return false, nil
 	}
 	owner := metav1.GetControllerOf(&p)
@@ -88,6 +97,9 @@ func (a *KubernetesDockerAdapter) isolatedPodOwnedBy(ctx context.Context, d *app
 		return false, nil
 	}
 	rs, err := a.client.AppsV1().ReplicaSets(a.namespace).Get(ctx, owner.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}

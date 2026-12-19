@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -56,7 +57,7 @@ func newExecAdapter(t *testing.T) (*KubernetesDockerAdapter, *fake.Clientset, fu
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := fake.NewClientset()
+	_, client := newTestAdapter(t)
 	var k kubernetes.Interface = execClient{client, rc}
 	a := NewWithClient(k, "d2k")
 	a.restConfig = cfg
@@ -81,18 +82,27 @@ func TestExecDuringPodReplacementRunsInTheNewPod(t *testing.T) {
 	if err := a.StartContainer(ctx, "web"); err != nil {
 		t.Fatal(err)
 	}
+	d, err := client.AppsV1().Deployments("d2k").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "d2k", UID: "web-rs-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}}
+	if _, err := client.AppsV1().ReplicaSets("d2k").Create(ctx, rs, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	owners := []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}
 	labels := map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}
 	started := metav1.NewTime(time.Now().Add(-time.Minute))
 	deleting := metav1.Now()
 	for _, p := range []*corev1.Pod{{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: "d2k", Labels: labels, CreationTimestamp: started, DeletionTimestamp: &deleting},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: "d2k", Labels: labels, OwnerReferences: owners, CreationTimestamp: started, DeletionTimestamp: &deleting},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
 			Name:  "web",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: started}},
 		}}},
 	}, {
-		ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "d2k", Labels: labels, CreationTimestamp: metav1.Now()},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "d2k", Labels: labels, OwnerReferences: owners, CreationTimestamp: metav1.Now()},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{
 			Name:  "web",
@@ -120,7 +130,7 @@ func TestExecDuringPodReplacementRunsInTheNewPod(t *testing.T) {
 		_, _ = client.CoreV1().Pods("d2k").UpdateStatus(ctx, p, metav1.UpdateOptions{})
 	}()
 
-	_, err := a.ExecContainer(ctx, ExecOptions{Name: "web", Cmd: []string{"true"}, AttachStdout: true}, ExecStreams{Stdout: io.Discard})
+	_, err = a.ExecContainer(ctx, ExecOptions{Name: "web", Cmd: []string{"true"}, AttachStdout: true}, ExecStreams{Stdout: io.Discard})
 	if err != nil && strings.Contains(err.Error(), "not running") {
 		t.Fatalf("exec during the replacement = %v, want it run in the new pod", err)
 	}
@@ -135,13 +145,24 @@ func TestExecTargetsWorkloadInsteadOfSidecar(t *testing.T) {
 	if _, _, err := a.CreateContainer(ctx, RunOptions{Name: "web", Image: "nginx"}); err != nil {
 		t.Fatal(err)
 	}
+	d, err := client.AppsV1().Deployments("d2k").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-pod", Namespace: "d2k", Labels: map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-pod", Namespace: "d2k", Labels: map[string]string{"app": "web", "d2k.portainer.io/managed-by": "d2k"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar"}, {Name: "web"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
 			{Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 			{Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
 		}},
+	}
+	foreign := p.DeepCopy()
+	foreign.Name = "a-foreign"
+	foreign.OwnerReferences[0].UID = "old-workload"
+	foreign.Status.ContainerStatuses[1].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	if _, err := client.CoreV1().Pods("d2k").Create(ctx, foreign, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := client.CoreV1().Pods("d2k").Create(ctx, p, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -163,7 +184,7 @@ func TestExecTargetsWorkloadInsteadOfSidecar(t *testing.T) {
 		t.Fatalf("expected exec and attach requests, got %v", requests)
 	}
 	for _, request := range requests {
-		if !strings.Contains(request, "container=web") || strings.Contains(request, "container=sidecar") {
+		if !strings.Contains(request, "/pods/web-pod/") || !strings.Contains(request, "container=web") || strings.Contains(request, "container=sidecar") {
 			t.Fatalf("request addressed the wrong container: %s", request)
 		}
 	}

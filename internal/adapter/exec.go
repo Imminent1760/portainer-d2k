@@ -14,7 +14,6 @@ import (
 	utilexec "k8s.io/client-go/util/exec"
 
 	"github.com/portainer/d2k/internal/errdefs"
-	"github.com/portainer/d2k/internal/types"
 )
 
 // ExecOptions mirrors the subset of docker exec flags d2k supports.
@@ -135,22 +134,15 @@ func workloadContainerName(deployment string, containers []corev1.Container) str
 // runningPod resolves the primary container before starting an exec/attach.
 // A running sidecar is not evidence that the managed container is running.
 func (a *KubernetesDockerAdapter) runningPod(ctx context.Context, name string) (*corev1.Pod, string, error) {
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return nil, "", err
-	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
-	if err != nil {
-		return nil, "", err
-	}
-	if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil {
-		return nil, "", errdefs.Conflict(fmt.Errorf("container %s is no longer managed", name))
 	}
 	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
 	if target == "" {
 		return nil, "", errdefs.Conflict(fmt.Errorf("container %s has no unambiguous managed container", name))
 	}
-	pod, err := a.currentPodForDeployment(ctx, resolved)
+	pod, err := a.currentPodForDeployment(ctx, d)
 	if err != nil && !errors.Is(err, errNoPod) {
 		return nil, "", err
 	}
@@ -173,6 +165,9 @@ func (a *KubernetesDockerAdapter) runningPod(ctx context.Context, name string) (
 				continue
 			}
 			if s.State.Running != nil && pod.Status.Phase == corev1.PodRunning {
+				if err := a.verifyReadPod(ctx, d, pod); err != nil {
+					return nil, "", err
+				}
 				return pod, target, nil
 			}
 			waiting = s.State.Waiting != nil && waitingWhileCreating[s.State.Waiting.Reason]

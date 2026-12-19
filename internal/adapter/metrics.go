@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/portainer/d2k/internal/errdefs"
+
 	"github.com/rs/zerolog/log"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -36,13 +38,13 @@ func initMetricsClient(restCfg *rest.Config) *metricsclient.Clientset {
 // ContainerUsage reads the container's CPU and memory use from the metrics
 // API. Without the metrics API, or before its first sample, use is zero.
 func (a *KubernetesDockerAdapter) ContainerUsage(ctx context.Context, name string) (Usage, error) {
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return Usage{}, err
 	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
-	if err != nil {
-		return Usage{}, fmt.Errorf("unable to get deployment %q: %w", resolved, err)
+	target := workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)
+	if target == "" {
+		return Usage{}, errdefs.Conflict(fmt.Errorf("container %q has no unambiguous managed container", name))
 	}
 	// docker stats answers from the container's own limit, as reported
 	// below, when host-wide node access isn't granted; see /info's Info.
@@ -51,25 +53,31 @@ func (a *KubernetesDockerAdapter) ContainerUsage(ctx context.Context, name strin
 		log.Warn().Str("context", "KubernetesAdapter").Err(err).Msg("ContainerUsage: unable to read host resources")
 	}
 	u := Usage{OnlineCPUs: max(ncpu, 1), MemoryLimit: hostMemory}
-	if c := d.Spec.Template.Spec.Containers; len(c) > 0 {
-		if limit, ok := c[0].Resources.Limits[corev1.ResourceMemory]; ok {
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if limit, ok := c.Resources.Limits[corev1.ResourceMemory]; c.Name == target && ok {
 			u.MemoryLimit = limit.Value()
 		}
 	}
 
-	pod, err := a.currentPodForDeployment(ctx, resolved)
+	pod, err := a.currentPodForDeployment(ctx, d)
 	if err == nil {
 		// A LimitRange's default limit is set on the pod only.
-		if c := pod.Spec.Containers; len(c) > 0 {
-			if limit, ok := c[0].Resources.Limits[corev1.ResourceMemory]; ok {
+		for _, c := range pod.Spec.Containers {
+			if limit, ok := c.Resources.Limits[corev1.ResourceMemory]; c.Name == target && ok {
 				u.MemoryLimit = limit.Value()
 			}
 		}
 	}
-	if errors.Is(err, errNoPod) || a.metricsClient == nil {
+	if errors.Is(err, errNoPod) {
 		return u, nil
 	}
 	if err != nil {
+		return Usage{}, err
+	}
+	if a.metricsClient == nil {
+		return u, nil
+	}
+	if err := a.verifyReadPod(ctx, d, pod); err != nil {
 		return Usage{}, err
 	}
 	metrics, err := a.metricsClient.MetricsV1beta1().PodMetricses(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{})
@@ -78,8 +86,10 @@ func (a *KubernetesDockerAdapter) ContainerUsage(ctx context.Context, name strin
 		return u, nil
 	}
 	for _, c := range metrics.Containers {
-		u.CPUNanoCores += c.Usage.Cpu().ScaledValue(resource.Nano)
-		u.MemoryBytes += c.Usage.Memory().Value()
+		if c.Name == target {
+			u.CPUNanoCores = c.Usage.Cpu().ScaledValue(resource.Nano)
+			u.MemoryBytes = c.Usage.Memory().Value()
+		}
 	}
 	return u, nil
 }

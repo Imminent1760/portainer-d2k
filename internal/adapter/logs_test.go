@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -33,7 +34,7 @@ func TestGetContainerLogsWaitsForContainerCreating(t *testing.T) {
 	pod := pods.Items[0]
 	pod.Status = corev1.PodStatus{
 		Phase:             corev1.PodPending,
-		ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}},
+		ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}},
 	}
 	if _, err := client.CoreV1().Pods(testNamespace).UpdateStatus(ctx, &pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func TestGetContainerLogsWaitsForContainerCreating(t *testing.T) {
 
 	pod.Status = corev1.PodStatus{
 		Phase:             corev1.PodRunning,
-		ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}},
+		ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}},
 	}
 	if _, err := client.CoreV1().Pods(testNamespace).UpdateStatus(ctx, &pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -105,7 +106,7 @@ func TestGetContainerLogsWaitsWhenNoContainerStatusYet(t *testing.T) {
 
 	pod.Status = corev1.PodStatus{
 		Phase:             corev1.PodRunning,
-		ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}},
+		ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}},
 	}
 	if _, err := client.CoreV1().Pods(testNamespace).UpdateStatus(ctx, &pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -189,10 +190,14 @@ func TestFollowLogsUntilTheContainerStops(t *testing.T) {
 	if err := a.StartContainer(ctx, "web"); err != nil {
 		t.Fatal(err)
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace,
-		Labels: map[string]string{"app": "web", types.LabelManagedBy: types.LabelManagedByValue}},
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace, UID: "web-pod-uid",
+		Labels: map[string]string{"app": "web", types.LabelManagedBy: types.LabelManagedByValue}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
-			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}}}
+			Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}}}
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -254,5 +259,17 @@ func TestMergeLogTail(t *testing.T) {
 	}
 	if got := strings.Count(mergeLogTail("", many.String()), "\n"); got > keptLogLines {
 		t.Errorf("merged %d lines, want at most %d", got, keptLogLines)
+	}
+}
+
+// A log follow must end when the selected Pod name is reused.
+func TestLogFollowRejectsReplacementPod(t *testing.T) {
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: testNamespace, UID: "old-pod"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", ContainerID: "containerd://old", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+	replacement := p.DeepCopy()
+	replacement.UID = "new-pod"
+	a, _ := newTestAdapter(t, replacement)
+	if a.stillRunning(context.Background(), p, "web") {
+		t.Fatal("log follow accepted a replacement Pod")
 	}
 }

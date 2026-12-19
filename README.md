@@ -452,6 +452,7 @@ Both modes use a namespace-scoped Role and a ClusterRole (below).
 | Resource | Verbs |
 |---|---|
 | deployments | get, list, watch, create, update, patch, delete |
+| replicasets | get _(verify Pod controller ownership for exec, attach, logs and stats)_ |
 | pods | get, list, watch, create, delete |
 | pods/log | get |
 | pods/exec, pods/attach | create |

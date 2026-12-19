@@ -14,10 +14,6 @@ fi
 # The manifest has separate YAML documents; retain only identity/RBAC objects.
 awk 'BEGIN {RS="\n---\n"; ORS="\n---\n"} /(^|\n)kind: (Namespace|ServiceAccount|Role|RoleBinding|ClusterRole|ClusterRoleBinding)(\n|$)/ {print}' deploy/kubernetes.yaml | kubectl apply -f -
 kubectl apply -f deploy/admission-policy.yaml
-kubectl apply -f deploy/network-isolation-rbac.yaml
-if [[ -f deploy/swarm-health-rbac.yaml ]]; then
-  kubectl apply -f deploy/swarm-health-rbac.yaml
-fi
 sa=system:serviceaccount:d2k:d2k
 yes_can() {
   if [[ "$(kubectl auth can-i "$@" --as="$sa")" != yes ]]; then
@@ -32,6 +28,12 @@ no_can() {
   fi
 }
 yes_can get replicasets.apps -n d2k
+no_can update replicasets.apps -n d2k
+no_can get replicasets.apps -n kube-system
+kubectl apply -f deploy/network-isolation-rbac.yaml
+if [[ -f deploy/swarm-health-rbac.yaml ]]; then
+  kubectl apply -f deploy/swarm-health-rbac.yaml
+fi
 yes_can create networkpolicies.networking.k8s.io -n d2k
 yes_can update leases.coordination.k8s.io/d2k-network-isolation -n d2k
 no_can update leases.coordination.k8s.io/unrelated -n d2k

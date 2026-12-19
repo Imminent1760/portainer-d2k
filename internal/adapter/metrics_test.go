@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -25,13 +26,17 @@ func TestContainerUsageMemoryLimitFromPod(t *testing.T) {
 	labels := managed()
 	labels["app"] = "web"
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-abc", Namespace: testNamespace, Labels: labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Resources: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
 		}}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	a, _ := newTestAdapter(t, d, node, pod)
+	foreign := pod.DeepCopy()
+	foreign.Name = "a-foreign"
+	foreign.OwnerReferences = nil
+	foreign.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
+	a, _ := newTestAdapter(t, d, node, pod, foreign)
 
 	u, err := a.ContainerUsage(context.Background(), "web")
 	if err != nil {
