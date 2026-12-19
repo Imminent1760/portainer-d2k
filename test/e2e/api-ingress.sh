@@ -107,3 +107,107 @@ else
 fi
 allow approved
 echo "PASS network approval does not bypass mTLS (peer certificate-required alert)"
+
+
+# The shipped ServiceAccount is namespace-scoped, but has native write
+# permissions within its namespace. Exercise the real API ownership checks,
+# not just an RBAC impersonation query.
+k -n "$ns" create deployment native-guard --image=busybox:1.37.0 --replicas=0
+k -n "$ns" create configmap native-guard --from-literal=fixture=unchanged
+k -n "$ns" create secret generic native-guard --from-literal=fixture=unchanged
+cat <<YAML | k -n "$ns" apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: native-guard
+spec:
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Mi
+YAML
+
+snapshot_native() {
+  local resource
+  for resource in deployment pvc configmap secret; do
+    k -n "$ns" get "$resource/native-guard" -o json |
+      jq -S 'del(.metadata.resourceVersion, .metadata.managedFields, .status)'
+  done
+}
+snapshot_native >"$WORKDIR/native-before.json"
+api_status() {
+  local method=$1 path=$2 expected=$3 got
+  shift 3
+  got=$(k -n "$clientns" exec approved -- curl -q -sS --connect-timeout 3 --max-time 15 \
+    --cacert /tls/ca.pem --cert /tls/cert.pem --key /tls/key.pem \
+    -X "$method" -o /dev/null -w '%{http_code}' "$@" "https://d2k.$ns.svc:2376$path") || return 1
+  if [[ "$got" != "$expected" ]]; then
+    echo "FAIL $method $path: expected $expected, got $got" >&2
+    return 1
+  fi
+}
+native_guard() {
+  api_status GET /containers/json 200
+  api_status GET /volumes 200
+  api_status GET /containers/native-guard/json 404
+  api_status POST /containers/native-guard/start 404
+  api_status DELETE '/containers/native-guard?force=true' 404
+  api_status GET /volumes/native-guard 404
+  api_status DELETE '/volumes/native-guard?force=true' 404
+  snapshot_native >"$WORKDIR/native-after.json"
+  cmp "$WORKDIR/native-before.json" "$WORKDIR/native-after.json"
+}
+native_guard
+echo "PASS real flat daemon leaves native Deployment and PVC untouched"
+
+# A valid isolation configuration must still be refused by the qualification
+# guard. Do not bypass it in a live acceptance script or enable workload mode.
+expect_startup_refusal() {
+  local expected=$1 deadline=$((SECONDS + 120)) found=false pod
+  while (( SECONDS < deadline )); do
+    pod=$(k -n "$ns" get pods -l app=d2k -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null)] | if length == 1 then .[0].metadata.name else "" end')
+    if [[ -n "$pod" ]] && k -n "$ns" logs "$pod" 2>/dev/null | grep -Fq "$expected"; then
+      found=true
+      break
+    fi
+    sleep 2
+  done
+  [[ "$found" == true ]] || { echo "FAIL missing refusal: $expected" >&2; return 1; }
+  [[ "$(k -n "$ns" get deployment d2k -o jsonpath='{.status.readyReplicas}')" =~ ^([0]|)$ ]]
+  if authenticated approved; then
+    echo "FAIL rejected mode served the Docker API" >&2
+    return 1
+  fi
+}
+k -n "$ns" set env deployment/d2k D2K_NETWORK_ISOLATION=true D2K_POD_CIDRS=10.244.0.0/16 D2K_SERVICE_CIDRS=10.96.0.0/12
+expect_startup_refusal 'network isolation forward-port is not yet qualified'
+echo "PASS shipped binary retains isolation activation guard"
+k -n "$ns" set env deployment/d2k D2K_NETWORK_ISOLATION- D2K_POD_CIDRS- D2K_SERVICE_CIDRS-
+k -n "$ns" rollout status deployment/d2k --timeout=240s
+allow approved
+
+# Test the marker interlock with an otherwise empty disposable workload
+# namespace. Restore this synthetic marker only; never retire real policies.
+k annotate namespace "$ns" d2k.portainer.io/network-isolation-mode=v2
+k -n "$ns" rollout restart deployment/d2k
+expect_startup_refusal 'namespace is marked for network isolation'
+k annotate namespace "$ns" d2k.portainer.io/network-isolation-mode-
+k -n "$ns" set env deployment/d2k D2K_SWARM_MODE=true
+k -n "$ns" rollout status deployment/d2k --timeout=240s
+allow approved
+native_guard
+api_status GET /secrets 200
+api_status GET /configs 200
+for object in secrets configs; do
+  api_status GET "/$object/native-guard" 404
+  api_status DELETE "/$object/native-guard" 404
+  api_status POST "/$object/create" 201 -H 'Content-Type: application/json' --data '{"Name":"approved-fixture","Data":"dGVzdA=="}'
+  api_status GET "/$object/approved-fixture" 200
+  api_status DELETE "/$object/approved-fixture" 204
+done
+api_status POST /nodes/native-guard/update 403 -H 'Content-Type: application/json' --data '{}'
+snapshot_native >"$WORKDIR/native-after.json"
+cmp "$WORKDIR/native-before.json" "$WORKDIR/native-after.json"
+allow approved
+echo "PASS real Swarm daemon refuses native resource mutations and accepts owned resources"
