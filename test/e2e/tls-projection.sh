@@ -32,14 +32,28 @@ diagnostics() {
   exit "$status"
 }
 trap diagnostics EXIT
-k -n "$ns" port-forward "pod/$pod" 26783:2376 >"$WORKDIR/forward.log" 2>&1 &
-forwards+=($!)
+# A rejected handshake may reset the tunnel, even while the serving Pod
+# remains healthy. Reconnect only to the original Pod; never substitute one.
+forward_pid=
+ensure_forward() {
+  if [[ -n "$forward_pid" ]] && kill -0 "$forward_pid" 2>/dev/null; then
+    return
+  fi
+  [[ "$(identity)" == "$original" ]] || return 1
+  k -n "$ns" port-forward "pod/$pod" 26783:2376 >>"$WORKDIR/forward.log" 2>&1 &
+  forward_pid=$!
+  forwards+=("$forward_pid")
+}
 ping() {
-  curl -q --silent --fail --max-time 3 --cacert "$1/ca.pem" --cert "$2/cert.pem" --key "$2/key.pem" https://localhost:26783/_ping
+  curl -q --silent --show-error --fail --max-time 3 --cacert "$1/ca.pem" --cert "$2/cert.pem" --key "$2/key.pem" https://localhost:26783/_ping
 }
 eventually_ping() {
   local deadline=$((SECONDS + 180))
-  until [[ "$(ping "$1" "$2" 2>/dev/null)" == OK ]]; do
+  while true; do
+    ensure_forward || return 1
+    if [[ "$(ping "$1" "$2" 2>/dev/null)" == OK ]]; then
+      return 0
+    fi
     if (( SECONDS >= deadline )); then
       echo "TLS positive control did not converge" >&2
       return 1
@@ -53,10 +67,18 @@ echo "PASS generated TLS projected and real daemon accepts client"
 k -n "$ns" create secret generic d2k-tls --from-file="$WORKDIR/rotated/server" --dry-run=client -o yaml | k apply -f - >/dev/null
 next="$WORKDIR/rotated/client"
 eventually_ping "$next" "$next"
+# Count actual server-side CA rejections in this disposable, isolated test.
+# Curl/port-forward transport failures alone are not evidence of rejection.
+rejections() {
+  local logs
+  logs=$(k -n "$ns" logs "$pod") || return 1
+  printf '%s\n' "$logs" | awk '/TLS handshake error.*failed to verify certificate: x509: certificate signed by unknown authority/ { n++ } END { print n+0 }'
+}
 # Confirm rejection of the old credential with the new server CA, bracketed
 # by successful fresh TLS handshakes to the same Pod and process.
 for attempt in 1 2 3; do
   eventually_ping "$next" "$next"
+  before=$(rejections)
   if ping "$next" "$old" >"$WORKDIR/old-client.out" 2>"$WORKDIR/old-client.err"; then
     echo "FAIL old client trust survived projected rotation" >&2
     exit 1
@@ -67,15 +89,17 @@ for attempt in 1 2 3; do
       *) echo "FAIL unexpected old-client curl status: $status" >&2; cat "$WORKDIR/old-client.err" >&2; exit 1 ;;
     esac
   fi
-  if [[ "$(ping "$next" "$next")" == OK ]]; then
-    if [[ "$original" != "$(identity)" ]]; then
-      echo "FAIL daemon identity or restart count changed during rotation" >&2
-      exit 1
-    fi
-    echo "PASS rotated projection accepted; old client denied; unchanged daemon process"
+  eventually_ping "$next" "$next"
+  after=$(rejections)
+  if [[ "$original" != "$(identity)" ]]; then
+    echo "FAIL daemon identity or restart count changed during rotation" >&2
+    exit 1
+  fi
+  if (( after > before )); then
+    echo "PASS rotated projection accepted; server logged old client CA rejection; unchanged daemon process"
     exit 0
   fi
-  echo "Transient positive-control interruption on attempt $attempt" >&2
+  echo "No server CA rejection evidence on attempt $attempt" >&2
 done
 echo "FAIL unable to bracket old-client rejection with positive controls" >&2
 exit 1
