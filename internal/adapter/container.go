@@ -1150,7 +1150,7 @@ func (a *KubernetesDockerAdapter) readContainerDeployment(ctx context.Context, n
 	nameOrID = strings.TrimPrefix(nameOrID, "/")
 	// A pinned lifecycle operation follows its original identity.
 	if fence, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok {
-		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, fence.name, metav1GetOptions{})
+		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, fence.name, metav1GetOptions())
 		if err != nil {
 			return nil, err
 		}
