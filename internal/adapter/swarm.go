@@ -744,7 +744,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	}
 
 	deploymentAnnotations := map[string]string{
-		types.AnnotationImageRef: cs.Image,
+		types.AnnotationImageRef:              cs.Image,
+		"d2k.portainer.io/swarm-original-name": spec.Name,
 	}
 	if isDNSRR {
 		deploymentAnnotations[types.AnnotationEndpointMode] = "dnsrr"
@@ -834,6 +835,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return nil, err
 	}
+	redeploy := false
 	created, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
@@ -848,6 +850,15 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			// standalone container or a workload d2k does not manage.
 			if existing.UID == "" || existing.DeletionTimestamp != nil || existing.Labels[types.LabelManagedBy] != types.LabelManagedByValue || existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 				return nil, errdefs.Conflict(fmt.Errorf("name %q conflicts with an existing object", spec.Name))
+			}
+			if raw := existing.Annotations["d2k.portainer.io/swarm-original-name"]; raw != "" && raw != spec.Name {
+				return nil, errdefs.Conflict(fmt.Errorf("service name collides with an existing service"))
+			}
+			if existing.Labels[types.LabelSwarmStack] != deployment.Labels[types.LabelSwarmStack] {
+				return nil, errdefs.Conflict(fmt.Errorf("service belongs to a different stack"))
+			}
+			if (existing.Annotations[types.AnnotationEndpointMode] == "dnsrr") != isDNSRR {
+				return nil, errdefs.Conflict(fmt.Errorf("changing endpoint mode requires service recreation"))
 			}
 			if a.isolation != nil {
 				if existing.Labels[isolationMemberLabel] == "" {
@@ -872,6 +883,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			if existing.Annotations[types.AnnotationSwarmServiceID] != "" {
 				deployment.Annotations[types.AnnotationSwarmServiceID] = existing.Annotations[types.AnnotationSwarmServiceID]
 			}
+			if err := a.verifySwarmRedeployServices(ctx, existing, a.desiredSwarmServices(spec, deployment, isDNSRR)); err != nil {
+				return nil, err
+			}
 			if err := a.checkIsolationLease(ctx); err != nil {
 				return nil, err
 			}
@@ -879,31 +893,45 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to update existing service %q: %w", name, updateErr)
 			}
-			if err := a.reconcileIsolationLocked(ctx); err != nil {
-				return nil, err
+			created = updated
+			redeploy = true
+		} else {
+			if errors.IsForbidden(err) {
+				// Surface quota / RBAC rejections directly so the Docker CLI sees the
+				// reason rather than hanging in the "preparing" task loop indefinitely.
+				return nil, fmt.Errorf("deployment rejected by Kubernetes: %w", err)
 			}
-			serviceID := updated.Annotations[types.AnnotationSwarmServiceID]
-			if serviceID == "" {
-				serviceID = swarmID(string(updated.UID))
-			}
-			return map[string]any{
-				"ID":       serviceID,
-				"Warnings": warnings,
-			}, nil
+			return nil, fmt.Errorf("unable to create deployment for service %q: %w", name, err)
 		}
-		if errors.IsForbidden(err) {
-			// Surface quota / RBAC rejections directly so the Docker CLI sees the
-			// reason rather than hanging in the "preparing" task loop indefinitely.
-			return nil, fmt.Errorf("deployment rejected by Kubernetes: %w", err)
-		}
-		return nil, fmt.Errorf("unable to create deployment for service %q: %w", name, err)
 	}
 
-	// Annotate the Deployment with its stable Swarm service ID.
-	serviceID := swarmID(string(created.UID))
-	created.Annotations[types.AnnotationSwarmServiceID] = serviceID
-	_, _ = a.client.AppsV1().Deployments(a.namespace).Update(ctx, created, metav1.UpdateOptions{})
+	// Existing annotation IDs remain stable; new IDs derive from the UID.
+	serviceID := serviceSwarmID(*created)
 
+	if err := a.ensureSwarmServices(ctx, created, a.desiredSwarmServices(spec, created, isDNSRR), !redeploy); err != nil {
+		if !redeploy {
+			// Preserve the original create rollback contract. Never delete a
+			// replacement or an independently updated Deployment.
+			if cleanupErr := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID, ResourceVersion: &created.ResourceVersion}}); cleanupErr != nil && !errors.IsNotFound(cleanupErr) {
+				return nil, fmt.Errorf("service endpoint creation failed: %w; rollback failed: %v", err, cleanupErr)
+			}
+		}
+		return nil, err
+	}
+
+	if err := a.reconcileIsolationLocked(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ID":       serviceID,
+		"Warnings": warnings,
+	}, nil
+}
+
+// desiredSwarmServices translates the endpoint once for initial creation,
+// compatibility checks and recovery of missing owned Services on redeploy.
+func (a *KubernetesDockerAdapter) desiredSwarmServices(spec swarmServiceSpec, d *appsv1.Deployment, isDNSRR bool) []*corev1.Service {
+	name := d.Name
 	// --- Kubernetes Services ---
 	// Always create a ClusterIP Service so the service name resolves via
 	// Kubernetes DNS within the namespace. This is what makes Docker short-name
@@ -938,7 +966,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	// headless Services are allowed without ports and still register the DNS
 	// name so short-name resolution (e.g. "redis") works from other pods.
 	clusterSvcSpec := corev1.ServiceSpec{
-		Selector: a.swarmIsolationSelector(name, deployment.Labels[isolationMemberLabel]),
+		Selector: a.swarmIsolationSelector(name, d.Labels[isolationMemberLabel]),
 		Ports:    clusterIPPorts,
 	}
 	if len(clusterIPPorts) == 0 {
@@ -963,7 +991,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dnsName,
 			Namespace: a.namespace,
-			Labels:    baseLabels,
+			Labels:    d.Labels,
 			Annotations: map[string]string{
 				"d2k.portainer.io/dns-service":    "true",
 				"d2k.portainer.io/dns-for-deploy": name,
@@ -971,17 +999,8 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		},
 		Spec: clusterSvcSpec,
 	}
-	a.bindWorkloadService(clusterSvc, created)
-	if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, clusterSvc, metav1.CreateOptions{}); svcErr != nil {
-		if !errors.IsAlreadyExists(svcErr) {
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
-			return nil, fmt.Errorf("unable to create DNS service for %q: %w", name, svcErr)
-		}
-		if claimErr := a.claimDNSService(ctx, clusterSvc, created); claimErr != nil {
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
-			return nil, claimErr
-		}
-	}
+	a.bindWorkloadService(clusterSvc, d)
+	services := []*corev1.Service{clusterSvc}
 
 	// Create a LoadBalancer Service for externally published ports — but only
 	// in VIP mode. In dnsrr/host-port mode pods bind directly via hostPort and
@@ -1008,28 +1027,112 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      serviceName(name) + "-lb",
 					Namespace: a.namespace,
-					Labels:    baseLabels,
+					Labels:    d.Labels,
 				},
 				Spec: corev1.ServiceSpec{
 					Type:     corev1.ServiceTypeLoadBalancer,
-					Selector: a.swarmIsolationSelector(name, deployment.Labels[isolationMemberLabel]),
+					Selector: a.swarmIsolationSelector(name, d.Labels[isolationMemberLabel]),
 					Ports:    lbPorts,
 				},
 			}
-			a.bindWorkloadService(lbSvc, created)
-			if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, lbSvc, metav1.CreateOptions{}); svcErr != nil {
-				warnings = append(warnings, fmt.Sprintf("d2k: unable to create LoadBalancer service for %q: %s", name, svcErr))
-			}
+			a.bindWorkloadService(lbSvc, d)
+			services = append(services, lbSvc)
 		}
 	}
+	return services
+}
 
-	if err := a.reconcileIsolationLocked(ctx); err != nil {
-		return nil, err
+func compatibleSwarmService(current, desired *corev1.Service, owner *appsv1.Deployment) bool {
+	if !serviceBoundToDeployment(current, owner) || current.DeletionTimestamp != nil ||
+		!maps.Equal(current.Spec.Selector, desired.Spec.Selector) ||
+		current.Spec.ExternalName != "" || len(current.Spec.ExternalIPs) != 0 ||
+		(current.Spec.ClusterIP == corev1.ClusterIPNone) != (desired.Spec.ClusterIP == corev1.ClusterIPNone) {
+		return false
 	}
-	return map[string]any{
-		"ID":       serviceID,
-		"Warnings": warnings,
-	}, nil
+	kind := func(s *corev1.Service) corev1.ServiceType {
+		if s.Spec.Type == "" {
+			return corev1.ServiceTypeClusterIP
+		}
+		return s.Spec.Type
+	}
+	return kind(current) == kind(desired) && slices.EqualFunc(current.Spec.Ports, desired.Spec.Ports, func(a, b corev1.ServicePort) bool {
+		// The API server allocates node ports and may default Protocol.
+		protocol := func(p corev1.Protocol) corev1.Protocol {
+			if p == "" {
+				return corev1.ProtocolTCP
+			}
+			return p
+		}
+		return a.Name == b.Name && a.Port == b.Port && a.TargetPort == b.TargetPort && protocol(a.Protocol) == protocol(b.Protocol)
+	})
+}
+
+// Existing Services may be missing after a partial failure, but do not
+// silently change an established endpoint or adopt another workload's Service.
+func (a *KubernetesDockerAdapter) verifySwarmRedeployServices(ctx context.Context, d *appsv1.Deployment, desired []*corev1.Service) error {
+	names := map[string]bool{}
+	for _, svc := range desired {
+		names[svc.Name] = true
+		current, err := a.client.CoreV1().Services(a.namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !compatibleSwarmService(current, svc, d) {
+			return errdefs.Conflict(fmt.Errorf("service endpoint %q is incompatible or not owned; recreate the service to change endpoints", svc.Name))
+		}
+	}
+	list, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: fmt.Sprintf("%s=%s,%s=%s", types.LabelSwarmManagedBy, types.LabelSwarmManagedByValue, types.LabelSwarmService, d.Name),
+	})
+	if err != nil {
+		return err
+	}
+	for _, svc := range list.Items {
+		if serviceBoundToDeployment(&svc, d) && !names[svc.Name] {
+			return errdefs.Conflict(fmt.Errorf("service endpoint %q would be removed; recreate the service to change endpoints", svc.Name))
+		}
+	}
+	return nil
+}
+
+func (a *KubernetesDockerAdapter) ensureSwarmServices(ctx context.Context, d *appsv1.Deployment, desired []*corev1.Service, reclaimDNS bool) error {
+	for _, svc := range desired {
+		current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, d.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.UID != d.UID || current.Generation != d.Generation || current.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] || current.DeletionTimestamp != nil {
+			return errdefs.Conflict(fmt.Errorf("service %q changed while reconciling endpoints", d.Name))
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
+		_, err = a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{})
+		if err == nil {
+			continue
+		}
+		if !errors.IsAlreadyExists(err) {
+			return err
+		}
+		existing, err := a.client.CoreV1().Services(a.namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if compatibleSwarmService(existing, svc, d) {
+			continue
+		}
+		if reclaimDNS && svc.Annotations["d2k.portainer.io/dns-service"] == "true" && !serviceBoundToDeployment(existing, d) {
+			if err := a.claimDNSService(ctx, svc, d); err != nil {
+				return err
+			}
+			continue
+		}
+		return errdefs.Conflict(fmt.Errorf("service endpoint %q is incompatible or not owned", svc.Name))
+	}
+	return nil
 }
 
 // claimDNSService reuses an existing bound Service, or reclaims a proven

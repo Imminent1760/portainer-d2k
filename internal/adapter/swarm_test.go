@@ -553,3 +553,37 @@ func TestSwarmStackRemovalProtectsForeignWorkloadsAndReferences(t *testing.T) {
 		t.Fatalf("unused stack config was not removed: %v, %v", configs, err)
 	}
 }
+
+// A stack redeploy repairs a missing owned endpoint, but does not silently
+// leave stale ports behind or overwrite a Deployment on an endpoint conflict.
+func TestSwarmRedeployReconcilesMissingServices(t *testing.T) {
+	ctx := context.Background()
+	a, client := newTestAdapter(t)
+	body := func(image string, port int) string {
+		return fmt.Sprintf(`{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":%q}},"EndpointSpec":{"Ports":[{"Protocol":"tcp","TargetPort":80,"PublishedPort":%d}]}}`, image, port)
+	}
+	if _, err := a.SwarmCreateService(ctx, strings.NewReader(body("nginx:old", 8080))); err != nil {
+		t.Fatal(err)
+	}
+	before, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CoreV1().Services(testNamespace).Delete(ctx, "web-lb", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SwarmCreateService(ctx, strings.NewReader(body("nginx:new", 8080))); err != nil {
+		t.Fatal(err)
+	}
+	lb, err := client.CoreV1().Services(testNamespace).Get(ctx, "web-lb", metav1.GetOptions{})
+	if err != nil || !serviceBoundToDeployment(lb, before) || lb.Spec.Ports[0].Port != 8080 {
+		t.Fatalf("missing owned endpoint not repaired: %v, %v", lb, err)
+	}
+	if _, err := a.SwarmCreateService(ctx, strings.NewReader(body("nginx:changed", 8081))); !errdefs.IsConflict(err) {
+		t.Fatalf("incompatible endpoint redeploy: %v", err)
+	}
+	after, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil || after.UID != before.UID || after.Spec.Template.Spec.Containers[0].Image != "nginx:new" {
+		t.Fatalf("endpoint conflict changed the Deployment: %v, %v", after, err)
+	}
+}
