@@ -62,6 +62,7 @@ func TestAutoRemove(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -117,6 +118,7 @@ func kubeletStops(ctx context.Context, client *fake.Clientset) {
 			return false, nil, nil
 		}
 		p.Status = corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  p.Spec.Containers[0].Name,
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 143, FinishedAt: metav1.Now()}},
 		}}}
 		if err := client.Tracker().Update(podsGVR, p, "d2k"); err != nil {
@@ -222,6 +224,7 @@ func TestWaitOnAStartingRunRemovedWhenItEnds(t *testing.T) {
 	}()
 	time.Sleep(100 * time.Millisecond) // the wait sees the container starting
 	p.Status = corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {

@@ -19,11 +19,14 @@ var now = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 func withReplicas(n int32, annotations map[string]string) appsv1.Deployment {
 	return appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Annotations: annotations},
-		Spec:       appsv1.DeploymentSpec{Replicas: &n},
+		Spec: appsv1.DeploymentSpec{Replicas: &n, Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
+		}},
 	}
 }
 
 func podWith(status corev1.ContainerStatus) corev1.Pod {
+	status.Name = "web"
 	return corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{status}}}
 }
 
@@ -185,7 +188,7 @@ func TestContainerRestartCount(t *testing.T) {
 func TestContainerHealth(t *testing.T) {
 	probe := &corev1.Probe{PeriodSeconds: 5, FailureThreshold: 3, InitialDelaySeconds: 10}
 	withProbe := withReplicas(1, nil)
-	withProbe.Spec.Template.Spec.Containers = []corev1.Container{{ReadinessProbe: probe}}
+	withProbe.Spec.Template.Spec.Containers = []corev1.Container{{Name: "web", ReadinessProbe: probe}}
 	running := func(since time.Duration, ready bool) []corev1.Pod {
 		return []corev1.Pod{podWith(corev1.ContainerStatus{Ready: ready, State: corev1.ContainerState{
 			Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-since))}}})}
@@ -221,14 +224,14 @@ func TestContainerHealth(t *testing.T) {
 
 func TestStartedContainerWithHealthcheckIsStarting(t *testing.T) {
 	d := withReplicas(1, nil)
-	d.Spec.Template.Spec.Containers = []corev1.Container{{ReadinessProbe: &corev1.Probe{PeriodSeconds: 5, FailureThreshold: 3}}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "web", ReadinessProbe: &corev1.Probe{PeriodSeconds: 5, FailureThreshold: 3}}}
 	// The pod is not scheduled yet: compose still needs a health status.
 	if s := containerState(d, nil, now); s.Health == nil || s.Health.Status != container.Starting {
 		t.Fatalf("health = %+v, want starting", s.Health)
 	}
 	// Created, not started: no health, as in Docker.
 	d = withReplicas(0, nil)
-	d.Spec.Template.Spec.Containers = []corev1.Container{{ReadinessProbe: &corev1.Probe{}}}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "web", ReadinessProbe: &corev1.Probe{}}}
 	if s := containerState(d, nil, now); s.Health != nil {
 		t.Fatalf("health of a created container = %+v, want none", s.Health)
 	}
@@ -285,5 +288,33 @@ func TestContainerStateOfAFailedStart(t *testing.T) {
 	}
 	if got.StartedAt != "0001-01-01T00:00:00Z" {
 		t.Errorf("StartedAt = %q, want Docker's zero time for a process that never started", got.StartedAt)
+	}
+}
+
+func TestContainerStateIgnoresSidecarStatus(t *testing.T) {
+	d := withReplicas(0, map[string]string{
+		types.AnnotationRestartPolicy: "no",
+		types.AnnotationStartedAt:     now.Add(-time.Minute).Format(time.RFC3339Nano),
+	})
+	d.Spec.Template.Spec.Containers = []corev1.Container{
+		{Name: "proxy", ReadinessProbe: &corev1.Probe{}},
+		{Name: "web", Image: "app", Command: []string{"app"}},
+	}
+	p := corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{
+		{Name: "proxy", Ready: true, RestartCount: 9, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "web", RestartCount: 1, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 23}}},
+	}}}
+	if got := containerState(d, []corev1.Pod{p}, now); got.Running || got.Status != container.StateExited || got.ExitCode != 23 || got.Health != nil {
+		t.Fatalf("sidecar hid application exit: %+v", got)
+	}
+	if got := containerRestartCount(d, []corev1.Pod{p}); got != 1 {
+		t.Fatalf("sidecar restart count: %d", got)
+	}
+	if got := deploymentToContainerJSON(d, []corev1.Pod{p}, ""); got.Path != "app" {
+		t.Fatalf("sidecar command exposed as application command: %q", got.Path)
+	}
+	p.Status.ContainerStatuses = p.Status.ContainerStatuses[:1]
+	if got := containerState(d, []corev1.Pod{p}, now); got.Running {
+		t.Fatalf("sidecar without target status reported running: %+v", got)
 	}
 }

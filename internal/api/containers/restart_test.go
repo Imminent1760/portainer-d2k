@@ -45,6 +45,7 @@ func TestRestartingContainerIsNotReportedExited(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+		Name:  p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -137,6 +138,7 @@ func kubeletRuns(ctx context.Context, client *fake.Clientset) {
 				return
 			}
 			p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  p.Spec.Containers[0].Name,
 				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 			}}}
 			_, _ = client.CoreV1().Pods("d2k").UpdateStatus(ctx, p, metav1.UpdateOptions{})

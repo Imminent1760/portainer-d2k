@@ -184,6 +184,9 @@ func copyLogLines(src io.Reader, dst io.Writer, last *time.Time, keepStamps bool
 }
 
 func targetContainerStatus(pod *corev1.Pod, target string) *corev1.ContainerStatus {
+	if target == "" {
+		return nil
+	}
 	for i := range pod.Status.ContainerStatuses {
 		if pod.Status.ContainerStatuses[i].Name == target {
 			return &pod.Status.ContainerStatuses[i]

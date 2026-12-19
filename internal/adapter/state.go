@@ -33,11 +33,11 @@ func containerState(d appsv1.Deployment, pods []corev1.Pod, now time.Time) conta
 		return state
 	}
 
-	status := newestContainerStatus(pods)
+	status := newestContainerStatus(pods, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers))
 	if status == nil || creating(status) {
 		// A pod Kubernetes replaces (deleted by hand, drained, evicted) is
 		// the container's run until the new pod's container starts.
-		if ran := newestRunStatus(pods); ran != nil {
+		if ran := newestRunStatus(pods, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)); ran != nil {
 			status = ran
 		}
 	}
@@ -74,9 +74,9 @@ func containerState(d appsv1.Deployment, pods []corev1.Pod, now time.Time) conta
 // for the container's whole life; Kubernetes keeps no restart history once
 // a pod is gone, so there is nothing more to add it to.
 func containerRestartCount(d appsv1.Deployment, pods []corev1.Pod) int {
-	status := newestContainerStatus(pods)
+	status := newestContainerStatus(pods, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers))
 	if status == nil || creating(status) {
-		if ran := newestRunStatus(pods); ran != nil {
+		if ran := newestRunStatus(pods, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)); ran != nil {
 			status = ran
 		}
 	}
@@ -92,7 +92,7 @@ func podContainerState(d appsv1.Deployment, pods []corev1.Pod, now time.Time) co
 	if state.StartedAt == "" {
 		return state
 	}
-	status := newestContainerStatus(pods)
+	status := newestContainerStatus(pods, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers))
 	switch {
 	case status == nil:
 		// Without a pod, the container was stopped; with one, it is starting.
@@ -172,8 +172,8 @@ func IsStarting(s *container.State) bool {
 // healthProbeOf returns the readiness probe carrying the container's
 // healthcheck, if it has one.
 func healthProbeOf(d appsv1.Deployment) *corev1.Probe {
-	if containers := d.Spec.Template.Spec.Containers; len(containers) > 0 {
-		return containers[0].ReadinessProbe
+	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); c != nil {
+		return c.ReadinessProbe
 	}
 	return nil
 }
@@ -219,19 +219,19 @@ func containerHealth(d appsv1.Deployment, status *corev1.ContainerStatus, now ti
 
 // newestContainerStatus returns the status of the container in the most
 // recently created pod.
-func newestContainerStatus(pods []corev1.Pod) *corev1.ContainerStatus {
+func newestContainerStatus(pods []corev1.Pod, target string) *corev1.ContainerStatus {
 	var newest *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
 		// A pod being deleted belongs to a run that is over.
-		if p.DeletionTimestamp == nil && len(p.Status.ContainerStatuses) > 0 && (newest == nil || p.CreationTimestamp.After(newest.CreationTimestamp.Time)) {
+		if p.DeletionTimestamp == nil && targetContainerStatus(p, target) != nil && (newest == nil || p.CreationTimestamp.After(newest.CreationTimestamp.Time)) {
 			newest = p
 		}
 	}
 	if newest == nil {
 		return nil
 	}
-	return &newest.Status.ContainerStatuses[0]
+	return targetContainerStatus(newest, target)
 }
 
 // creating reports whether the container has not run yet in its pod.
@@ -242,14 +242,14 @@ func creating(s *corev1.ContainerStatus) bool {
 // newestRunStatus returns the status of the container in the most recently
 // created pod, being deleted or not, whose container has run. A pod that
 // ended and is kept (evicted) belongs to an earlier run.
-func newestRunStatus(pods []corev1.Pod) *corev1.ContainerStatus {
+func newestRunStatus(pods []corev1.Pod, target string) *corev1.ContainerStatus {
 	var newest *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
 			continue
 		}
-		if s := p.Status.ContainerStatuses; len(s) > 0 && (s[0].State.Running != nil || s[0].State.Terminated != nil || s[0].RestartCount > 0) &&
+		if s := targetContainerStatus(p, target); s != nil && (s.State.Running != nil || s.State.Terminated != nil || s.RestartCount > 0) &&
 			(newest == nil || p.CreationTimestamp.After(newest.CreationTimestamp.Time)) {
 			newest = p
 		}
@@ -257,7 +257,7 @@ func newestRunStatus(pods []corev1.Pod) *corev1.ContainerStatus {
 	if newest == nil {
 		return nil
 	}
-	return &newest.Status.ContainerStatuses[0]
+	return targetContainerStatus(newest, target)
 }
 
 func lastTermination(s *corev1.ContainerStatus) *corev1.ContainerStateTerminated {

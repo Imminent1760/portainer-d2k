@@ -451,7 +451,20 @@ func (a *KubernetesDockerAdapter) ListContainers(ctx context.Context, all bool) 
 	var summaries []ContainerSummary
 
 	for _, d := range deployments.Items {
-		summary := deploymentToSummary(d, podsByContainer[d.Name])
+		if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+			continue
+		}
+		var owned []corev1.Pod
+		for _, p := range podsByContainer[d.Name] {
+			ok, err := a.podOwnedByDeployment(ctx, &d, p)
+			if err != nil {
+				return nil, err
+			}
+			if ok && p.UID != "" {
+				owned = append(owned, p)
+			}
+		}
+		summary := deploymentToSummary(d, owned)
 		if !all && summary.State != string(container.StateRunning) && summary.State != string(container.StateRestarting) {
 			continue
 		}
@@ -905,15 +918,11 @@ func (a *KubernetesDockerAdapter) RenameContainer(ctx context.Context, nameOrID,
 
 // InspectContainer implements docker inspect for a single container.
 func (a *KubernetesDockerAdapter) InspectContainer(ctx context.Context, name string) (*container.InspectResponse, error) {
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if err != nil {
-		return nil, fmt.Errorf("unable to get deployment %q: %w", resolved, err)
-	}
+	resolved := d.Name
 
 	lbIP := ""
 	svc, svcErr := a.client.CoreV1().Services(a.namespace).Get(ctx, publishedServiceName(resolved), metav1GetOptions())
@@ -924,14 +933,14 @@ func (a *KubernetesDockerAdapter) InspectContainer(ctx context.Context, name str
 		}
 	}
 
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(d.Name))
+	pods, err := a.lifecyclePods(ctx, d)
 	if err != nil {
 		return nil, fmt.Errorf("unable to list pods of %q: %w", resolved, err)
 	}
 
 	result := deploymentToContainerJSON(*d, pods.Items, lbIP)
-	if c := d.Spec.Template.Spec.Containers; a.gpuResourceName != "" && len(c) > 0 {
-		if q, ok := c[0].Resources.Limits[corev1.ResourceName(a.gpuResourceName)]; ok && q.Value() > 0 {
+	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); a.gpuResourceName != "" && c != nil {
+		if q, ok := c.Resources.Limits[corev1.ResourceName(a.gpuResourceName)]; ok && q.Value() > 0 {
 			// The request docker run --gpus N sends.
 			result.HostConfig.DeviceRequests = []container.DeviceRequest{{Count: int(q.Value()), Capabilities: [][]string{{"gpu"}}}}
 		}
@@ -1307,8 +1316,8 @@ func deploymentToContainerJSON(d appsv1.Deployment, pods []corev1.Pod, lbIP stri
 	state := containerState(d, pods, time.Now())
 
 	var spec corev1.Container
-	if containers := d.Spec.Template.Spec.Containers; len(containers) > 0 {
-		spec = containers[0]
+	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); c != nil {
+		spec = *c
 	}
 	env := []string{}
 	for _, e := range spec.Env {
@@ -1835,13 +1844,14 @@ func volumeClaims(d appsv1.Deployment) map[string]string {
 // HostConfig that creates them: binds, or mounts for those with a subpath,
 // which a bind cannot express.
 func volumeConfig(d appsv1.Deployment) ([]string, []mount.Mount) {
-	if len(d.Spec.Template.Spec.Containers) == 0 {
+	c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers)
+	if c == nil {
 		return nil, nil
 	}
 	claims := volumeClaims(d)
 	var binds []string
 	var mounts []mount.Mount
-	for _, m := range d.Spec.Template.Spec.Containers[0].VolumeMounts {
+	for _, m := range c.VolumeMounts {
 		claim, ok := claims[m.Name]
 		switch {
 		case !ok:
@@ -1860,7 +1870,8 @@ func volumeConfig(d appsv1.Deployment) ([]string, []mount.Mount) {
 // dockerTmpfs returns the container's memory-backed mounts as the
 // HostConfig that creates them: ShmSize for /dev/shm, Tmpfs for the rest.
 func dockerTmpfs(d appsv1.Deployment) (shmSize int64, tmpfs map[string]string) {
-	if len(d.Spec.Template.Spec.Containers) == 0 {
+	c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers)
+	if c == nil {
 		return 0, nil
 	}
 	volumes := map[string]*corev1.EmptyDirVolumeSource{}
@@ -1869,7 +1880,7 @@ func dockerTmpfs(d appsv1.Deployment) (shmSize int64, tmpfs map[string]string) {
 			volumes[v.Name] = v.EmptyDir
 		}
 	}
-	for _, m := range d.Spec.Template.Spec.Containers[0].VolumeMounts {
+	for _, m := range c.VolumeMounts {
 		v, ok := volumes[m.Name]
 		if !ok {
 			continue
@@ -1894,10 +1905,11 @@ func dockerTmpfs(d appsv1.Deployment) (shmSize int64, tmpfs map[string]string) {
 func containerMounts(d appsv1.Deployment) []container.MountPoint {
 	claims := volumeClaims(d)
 	mounts := []container.MountPoint{}
-	if len(d.Spec.Template.Spec.Containers) == 0 {
+	c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers)
+	if c == nil {
 		return mounts
 	}
-	for _, m := range d.Spec.Template.Spec.Containers[0].VolumeMounts {
+	for _, m := range c.VolumeMounts {
 		if claim, ok := claims[m.Name]; ok {
 			mounts = append(mounts, container.MountPoint{
 				Type:        mount.TypeVolume,

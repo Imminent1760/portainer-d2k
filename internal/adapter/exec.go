@@ -119,6 +119,17 @@ func (a *KubernetesDockerAdapter) AttachContainer(ctx context.Context, name stri
 // workloadContainerName identifies the primary container of a d2k workload.
 // Older deployments can have a different name, but only a single-container
 // template is unambiguous in that case.
+// workloadContainer returns the same primary container used for exec, logs and readback.
+func workloadContainer(deployment string, containers []corev1.Container) *corev1.Container {
+	target := workloadContainerName(deployment, containers)
+	for i := range containers {
+		if target != "" && containers[i].Name == target {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
 func workloadContainerName(deployment string, containers []corev1.Container) string {
 	for _, c := range containers {
 		if c.Name == deployment {

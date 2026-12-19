@@ -2027,8 +2027,7 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 
 	image := d.Annotations[types.AnnotationImageRef]
 	var envSlice []string
-	if len(d.Spec.Template.Spec.Containers) > 0 {
-		c := d.Spec.Template.Spec.Containers[0]
+	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); c != nil {
 		if image == "" {
 			image = c.Image
 		}
@@ -2239,8 +2238,8 @@ func (a *KubernetesDockerAdapter) swarmServiceEndpoint(ctx context.Context, d ap
 func (a *KubernetesDockerAdapter) swarmServiceEndpointDNSRR(ctx context.Context, d appsv1.Deployment) map[string]any {
 	// Build published ports from hostPort entries on the container spec.
 	var ports []any
-	if len(d.Spec.Template.Spec.Containers) > 0 {
-		for _, cp := range d.Spec.Template.Spec.Containers[0].Ports {
+	if c := workloadContainer(d.Name, d.Spec.Template.Spec.Containers); c != nil {
+		for _, cp := range c.Ports {
 			proto := "tcp"
 			if cp.Protocol == corev1.ProtocolUDP {
 				proto = "udp"
@@ -2459,8 +2458,8 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 }
 
 func podImage(p corev1.Pod) string {
-	if len(p.Spec.Containers) > 0 {
-		return p.Spec.Containers[0].Image
+	if c := workloadContainer(swarmTargetContainerName(p), p.Spec.Containers); c != nil {
+		return c.Image
 	}
 	return ""
 }

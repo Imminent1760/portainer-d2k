@@ -256,6 +256,7 @@ func TestInspectReportsRestartCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Status = corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+		Name:         "web",
 		RestartCount: 4,
 		State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
 	}}}
@@ -967,6 +968,7 @@ func TestLogsOfAStoppedContainer(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace,
 		Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "db",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}}}
 	bindLifecycleFixture(t, a, pod, "db")
 	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
@@ -1038,6 +1040,7 @@ func TestStopRecordsTheExitCode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace,
 			Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "db",
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}},
 		}}},
 	}
@@ -1315,7 +1318,7 @@ func TestRestartRecordsItIsRestarting(t *testing.T) {
 			// Its pod runs, so the restart does not wait for it.
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "db-abc", Namespace: testNamespace, UID: "test-db-pod", Labels: d.Spec.Template.Labels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}},
-				Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "db", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
 			}
 			if err := client.Tracker().Add(pod); err != nil && !apierrors.IsAlreadyExists(err) {
 				t.Error(err)

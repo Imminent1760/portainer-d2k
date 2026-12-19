@@ -35,7 +35,7 @@ func startWith(t *testing.T, a *KubernetesDockerAdapter, name string, runOnce bo
 		}
 		if len(pods.Items) > 0 {
 			p := pods.Items[0]
-			p.Status = corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{State: state}}}
+			p.Status = corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{Name: p.Spec.Containers[0].Name, State: state}}}
 			if _, err := a.client.CoreV1().Pods(testNamespace).UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
