@@ -55,7 +55,7 @@ k -n "$NS" wait --for=delete pod -l app=d2k --timeout=120s >/dev/null || exit 1
 # These Services were created by this test. Never infer adoption consent
 # from labels on a real cluster.
 umask 077
-k config view --raw --minify >"$WORKDIR/migration-kubeconfig" || exit 1
+k config view --raw --minify --flatten >"$WORKDIR/migration-kubeconfig" || exit 1
 (cd "$ROOT" && go build -o "$WORKDIR/d2k-migrate" ./cmd) || exit 1
 bind() {
 	D2K_NAMESPACE="$NS" D2K_KUBECONFIG="$WORKDIR/migration-kubeconfig" D2K_NETWORK_ISOLATION=false "$WORKDIR/d2k-migrate" service bind "$@"

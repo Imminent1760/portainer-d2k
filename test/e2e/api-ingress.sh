@@ -93,10 +93,17 @@ k label namespace "$clientns" d2k.portainer.io/api-client=true
 allow approved
 echo "PASS approved Pod alone cannot access the API"
 
-if ping approved; then
+if output=$(ping approved 2>&1); then
   echo "FAIL API accepted an approved source without a client certificate" >&2
   exit 1
+else
+  status=$?
+  # Require the peer TLS alert, not an arbitrary connection failure. The
+  # approved client must still succeed immediately after this rejection.
+  if [[ "$status" != 56 && "$status" != 35 ]] || ! grep -Fq "alert certificate required" <<<"$output"; then
+    echo "$output" >&2
+    exit 1
+  fi
 fi
 allow approved
-k -n "$ns" logs deployment/d2k | grep -F "client didn't provide a certificate" >/dev/null
-echo "PASS network approval does not bypass mTLS"
+echo "PASS network approval does not bypass mTLS (peer certificate-required alert)"

@@ -423,6 +423,10 @@ def run_app_body(app, r, dir_, project):
 
 
 def main(argv):
+    unknown = set(argv) - {a["name"] for a in CORPUS}
+    if unknown:
+        print(f"unknown apps: {', '.join(sorted(unknown))}", file=sys.stderr)
+        return 2
     apps = [a for a in CORPUS if not argv or a["name"] in argv]
     if not apps:
         print("no matching app", file=sys.stderr)

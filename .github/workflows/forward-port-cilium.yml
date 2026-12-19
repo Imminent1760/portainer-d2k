@@ -34,6 +34,9 @@ jobs:
       - name: Prepare controlled outside-cluster HTTP fixture
         run: |
           docker pull busybox:1.37.0
+          kind load docker-image busybox:1.37.0 --name d2k-cilium
+          docker pull curlimages/curl:8.12.1
+          kind load docker-image curlimages/curl:8.12.1 --name d2k-cilium
           docker run -d --name d2k-world --network kind busybox:1.37.0 sh -c 'mkdir -p /www; echo d2k-ok >/www/index.html; exec httpd -f -p 8080 -h /www'
           echo "D2K_TEST_WORLD_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' d2k-world)" >> "$GITHUB_ENV"
       - name: Install and verify actual namespace-scoped permissions
