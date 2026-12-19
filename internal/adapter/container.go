@@ -758,6 +758,13 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	if err != nil {
 		return err
 	}
+	if started, deferred := ctx.Value(autoRemoveRunKey{}).(string); deferred {
+		if started == "" || d.Annotations[types.AnnotationStartedAt] != started ||
+			d.Annotations[types.AnnotationAutoRemove] != "true" || d.Annotations[types.AnnotationRestarting] != "" ||
+			containerState(*d, owned.Items, time.Now()).Status != container.StateExited {
+			return errdefs.NotModified(fmt.Errorf("container run changed before automatic removal"))
+		}
+	}
 	if err := a.revokeIsolationMembership(steps, *d, nil); err != nil {
 		return err
 	}

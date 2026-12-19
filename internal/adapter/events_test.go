@@ -19,6 +19,7 @@ import (
 func eventDeployment(replicas int32, annotations map[string]string) *appsv1.Deployment {
 	d := deployment("web-k8s", "11111111-0000-4000-8000-000000000001", managed())
 	d.Spec.Replicas = &replicas
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "web-k8s"}}
 	d.Annotations = map[string]string{
 		types.AnnotationDockerName:   "web",
 		types.AnnotationImageRef:     "nginx:alpine",
@@ -82,9 +83,10 @@ func TestPodEventsReportDeaths(t *testing.T) {
 	terminations := map[string]int32{}
 	pod := func(restarts int32, exit int32) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				RestartCount:         restarts,
+				Name:                 "web-k8s",
+				RestartCount:                 restarts,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit}},
 			}}},
 		}
@@ -110,7 +112,7 @@ func TestPodEventsReportsALostPodKilled(t *testing.T) {
 	d := eventDeployment(0, map[string]string{types.AnnotationRestartPolicy: "no", types.AnnotationStartedAt: "2026-01-01T00:00:00Z"})
 	known := map[string]*appsv1.Deployment{"web-k8s": d}
 	terminations, podApp := map[string]int32{}, map[string]string{}
-	lost := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}}}
+	lost := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}}}
 
 	if got := podEvents(known, terminations, podApp, watch.Added, lost, time.Now()); got != nil {
 		t.Fatalf("added = %q, want no event", actions(got))
@@ -124,7 +126,7 @@ func TestPodEventsReportsALostPodKilled(t *testing.T) {
 	// killed again when it is deleted.
 	stopped := eventDeployment(0, map[string]string{types.AnnotationRestartPolicy: "no", types.AnnotationStartedAt: "2026-01-01T00:00:00Z", types.AnnotationStoppedAt: "2026-01-01T00:01:00Z"})
 	known["web-k8s"] = stopped
-	own := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-def", Labels: map[string]string{"app": "web-k8s"}}}
+	own := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-def", UID: "web-k8s-def-uid", Labels: map[string]string{"app": "web-k8s"}}}
 	if got := podEvents(known, terminations, podApp, watch.Deleted, own, time.Now()); got != nil {
 		t.Fatalf("delete of a pod d2k recorded stopping = %q, want no event", actions(got))
 	}
@@ -132,9 +134,9 @@ func TestPodEventsReportsALostPodKilled(t *testing.T) {
 	// A pod whose termination was already reported (and so already died) is
 	// not reported killed again when it is finally deleted.
 	known["web-k8s"] = d
-	terminated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-ghi", Labels: map[string]string{"app": "web-k8s"}},
+	terminated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-ghi", UID: "web-k8s-ghi-uid", Labels: map[string]string{"app": "web-k8s"}},
 		Spec:   corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever},
-		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}}}}}}
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web-k8s", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}}}}}}
 	if got := podEvents(known, terminations, podApp, watch.Modified, terminated, time.Now()); len(got) != 1 || got[0].Action != events.ActionDie {
 		t.Fatalf("modified with a termination = %+v, want one die event", got)
 	}
@@ -153,7 +155,7 @@ func TestPodEventsReportsAnAdmissionRejectionDead(t *testing.T) {
 	known := map[string]*appsv1.Deployment{"web-k8s": d}
 	terminations, podApp := map[string]int32{}, map[string]string{}
 	rejected := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 		Status:     corev1.PodStatus{Phase: corev1.PodFailed},
 	}
 
@@ -341,10 +343,11 @@ func TestPodEventsReportEachCrashOnce(t *testing.T) {
 		{2, terminated}, {2, backOff}, {3, running},
 	} {
 		p := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyOnFailure},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				RestartCount: s.restarts, State: s.state,
+				Name:                 "web-k8s",
+				RestartCount:         s.restarts, State: s.state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 			}}},
 		}
@@ -364,10 +367,11 @@ func TestPodEventsReportAStopAsADeath(t *testing.T) {
 	terminations, podApp := map[string]int32{}, map[string]string{}
 	pod := func(restarts int32, state corev1.ContainerState) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-				RestartCount: restarts, State: state,
+				Name:                 "web-k8s",
+				RestartCount:         restarts, State: state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 			}}},
 		}
@@ -408,17 +412,21 @@ func TestEventsReportARestartAsAStart(t *testing.T) {
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: managedLabels("web")},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
-				RestartCount: restarts, State: state,
+				Name:                 "web",
+				RestartCount:         restarts, State: state,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}},
 			}}},
 		}
-		if _, err := pods.Get(ctx, name, metav1.GetOptions{}); err != nil {
+		existing, err := pods.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			bindLifecycleFixture(t, a, p, "web")
 			if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			return
 		}
-		if _, err := pods.UpdateStatus(ctx, p, metav1.UpdateOptions{}); err != nil {
+		existing.Status = p.Status
+		if _, err := pods.UpdateStatus(ctx, existing, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -488,8 +496,9 @@ func TestRelistReportsAStoppedContainerWhosePodWentDead(t *testing.T) {
 		running: map[string]string{}, died: map[string]death{}, volumes: map[string]bool{},
 	}
 	running := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", Labels: map[string]string{"app": "web-k8s"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-k8s-abc", UID: "web-k8s-abc-uid", Labels: map[string]string{"app": "web-k8s"}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "web-k8s",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 		}}},
 	}
@@ -505,7 +514,7 @@ func TestRelistReportsAStoppedContainerWhosePodWentDead(t *testing.T) {
 	// and runs again, as a restart policy restart does in Docker.
 	s.relist([]appsv1.Deployment{*eventDeployment(1, always)}, []corev1.Pod{running}, nil, time.Now())
 	replacement := *running.DeepCopy()
-	replacement.Name = "web-k8s-def"
+	replacement.Name, replacement.UID = "web-k8s-def", "web-k8s-def-uid"
 	got = actions(s.relist([]appsv1.Deployment{*eventDeployment(1, always)}, []corev1.Pod{replacement}, nil, time.Now()))
 	if want := []string{"container die", "container start"}; !slices.Equal(got, want) {
 		t.Fatalf("relist after a pod replacement = %q, want %q", got, want)
@@ -711,5 +720,28 @@ func TestVolumeEventsNameTheDockerVolume(t *testing.T) {
 		if len(msgs) != 1 || msgs[0].Actor.ID != "shop_db_data" {
 			t.Errorf("%s: volume events = %+v, want one for shop_db_data", kind, msgs)
 		}
+	}
+}
+
+func TestDeploymentReplacementRetiresOldEventIdentity(t *testing.T) {
+	old := eventDeployment(1, nil)
+	replacement := old.DeepCopy()
+	replacement.UID = "new-deployment-uid"
+	s := &eventState{
+		known:        map[string]*appsv1.Deployment{old.Name: old},
+		terminations: map[string]int32{"old-pod-uid": 1},
+		podApp:       map[string]string{"old-pod-uid": old.Name},
+		running:      map[string]string{"old-pod-uid": old.Name},
+	}
+	msgs := s.deploymentChange(watch.Added, replacement, time.Now())
+	if !slices.Equal(actions(msgs), []string{"container die", "container destroy", "container create"}) ||
+		msgs[0].Actor.ID != containerID(old.UID) || msgs[2].Actor.ID != containerID(replacement.UID) {
+		t.Fatalf("replacement events: %+v", msgs)
+	}
+	if len(s.podApp) != 0 || len(s.running) != 0 || len(s.terminations) != 0 {
+		t.Fatal("retired Pod identity survived replacement")
+	}
+	if msgs := s.deploymentChange(watch.Deleted, old, time.Now()); len(msgs) != 0 || s.known[old.Name].UID != replacement.UID {
+		t.Fatalf("stale delete retired successor: %+v", msgs)
 	}
 }

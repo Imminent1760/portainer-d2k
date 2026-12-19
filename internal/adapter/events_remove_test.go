@@ -118,7 +118,7 @@ func TestEventsReportARemovedRunOnceContainerDeadWhilePodsEndGracefully(t *testi
 				}
 				go func() {
 					time.Sleep(300 * time.Millisecond)
-					p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}}}
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: p.Spec.Containers[0].Name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}}}
 					_ = client.Tracker().Update(podsGVR, p, testNamespace)
 					time.Sleep(100 * time.Millisecond)
 					_ = client.Tracker().Delete(podsGVR, testNamespace, p.Name)

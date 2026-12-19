@@ -138,14 +138,15 @@ func TestRunOnceContainer(t *testing.T) {
 
 func TestRunOnceContainerDies(t *testing.T) {
 	d := deployment("job", "uid-1", managed())
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "job"}}
 	known := map[string]*appsv1.Deployment{"job": d}
 	terminations, podApp := map[string]int32{}, map[string]string{}
-	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "job-x", Labels: map[string]string{"app": "job"}},
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "job-x", UID: "job-x-uid", Labels: map[string]string{"app": "job"}},
 		Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever}}
 	if msgs := podEvents(known, terminations, podApp, watch.Added, p, time.Now()); len(msgs) != 0 {
 		t.Fatalf("events for a new pod = %+v", msgs)
 	}
-	p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}}}}
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "job", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3}}}}
 	msgs := podEvents(known, terminations, podApp, watch.Modified, p, time.Now())
 	if len(msgs) != 1 || msgs[0].Action != events.ActionDie || msgs[0].Actor.Attributes["exitCode"] != "3" {
 		t.Fatalf("events for an exited pod = %+v, want die with exit code 3", msgs)

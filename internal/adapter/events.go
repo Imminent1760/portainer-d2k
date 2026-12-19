@@ -133,24 +133,46 @@ func (a *KubernetesDockerAdapter) watchEvents(ctx context.Context, state *eventS
 	if err != nil {
 		return fmt.Errorf("unable to list volumes: %w", err)
 	}
-	first := !state.listed
-	for _, m := range state.relist(deps.Items, pods.Items, pvcs.Items, time.Now()) {
-		a.events.publish(m)
-		if m.Type == events.ContainerEventType && (m.Action == events.ActionDie || m.Action == events.ActionStop) && autoRemoves(state.known, m.Actor.ID) {
-			go a.autoRemove(ctx, m.Actor.ID)
+	// Labels identify candidates; a controller UID establishes attribution.
+	byName := map[string]*appsv1.Deployment{}
+	var managed []appsv1.Deployment
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		if d.UID != "" && d.Labels[types.LabelManagedBy] == types.LabelManagedByValue {
+			byName[d.Name] = d
+			managed = append(managed, *d)
 		}
 	}
+	var owned []corev1.Pod
+	for _, p := range pods.Items {
+		d := byName[p.Labels["app"]]
+		if d == nil || p.UID == "" {
+			continue
+		}
+		ok, err := a.podOwnedByDeployment(ctx, d, p)
+		if err != nil {
+			return err
+		}
+		if ok {
+			owned = append(owned, p)
+		}
+	}
+	first := !state.listed
+	for _, m := range state.relist(managed, owned, pvcs.Items, time.Now()) {
+		a.events.publish(m)
+		a.scheduleAutoRemove(ctx, state.known, m)
+	}
 	if first {
-		a.finishRestarts(ctx, deps.Items)
+		a.finishRestarts(ctx, managed)
 		// As the Docker daemon does when it starts, remove the AutoRemove
 		// containers whose run ended while nothing watched.
 		podsByContainer := map[string][]corev1.Pod{}
-		for _, p := range pods.Items {
+		for _, p := range owned {
 			podsByContainer[p.Labels["app"]] = append(podsByContainer[p.Labels["app"]], p)
 		}
-		for _, d := range deps.Items {
+		for _, d := range managed {
 			if d.Annotations[types.AnnotationAutoRemove] == "true" && containerState(d, podsByContainer[d.Name], time.Now()).Status == container.StateExited {
-				go a.autoRemove(ctx, containerID(d.UID))
+				go a.autoRemove(ctx, containerID(d.UID), d.Annotations[types.AnnotationStartedAt])
 			}
 		}
 	}
@@ -185,22 +207,31 @@ func (a *KubernetesDockerAdapter) watchEvents(ctx context.Context, state *eventS
 				return fmt.Errorf("deployment watch closed")
 			}
 			if d, isDeployment := e.Object.(*appsv1.Deployment); isDeployment {
-				now := time.Now()
-				if e.Type == watch.Deleted {
-					msgs = state.removedEvents(d.Name, now)
-				}
-				msgs = append(msgs, deploymentEvents(state.known, e.Type, d, now)...)
+				msgs = state.deploymentChange(e.Type, d, time.Now())
 			}
 		case e, ok := <-podWatch.ResultChan():
 			if !ok {
 				return fmt.Errorf("pod watch closed")
 			}
 			if p, isPod := e.Object.(*corev1.Pod); isPod {
+				d := state.known[p.Labels["app"]]
+				if d == nil || p.UID == "" {
+					continue
+				}
+				owned, err := a.podOwnedByDeployment(ctx, d, *p)
+				if err != nil {
+					return err
+				}
+				// A previously verified UID can finish deletion after its
+				// ReplicaSet disappears. Never attach a new UID by name.
+				if !owned && !(e.Type == watch.Deleted && state.podApp[string(p.UID)] == d.Name) {
+					continue
+				}
 				now := time.Now()
 				msgs = podEvents(state.known, state.terminations, state.podApp, e.Type, p, now)
-				msgs = append(msgs, state.restartEvents(p.Labels["app"], p.Name, e.Type != watch.Deleted && containerRuns(p), len(msgs) > 0, now)...)
+				msgs = append(msgs, state.restartEvents(d.Name, string(p.UID), e.Type != watch.Deleted && containerRuns(d, p), len(msgs) > 0, now)...)
 				if e.Type == watch.Deleted {
-					delete(state.stopping, p.Name)
+					delete(state.stopping, string(p.UID))
 				}
 			}
 		case e, ok := <-pvcWatch.ResultChan():
@@ -213,9 +244,7 @@ func (a *KubernetesDockerAdapter) watchEvents(ctx context.Context, state *eventS
 		}
 		for _, m := range msgs {
 			a.events.publish(m)
-			if m.Type == events.ContainerEventType && (m.Action == events.ActionDie || m.Action == events.ActionStop) && autoRemoves(state.known, m.Actor.ID) {
-				go a.autoRemove(ctx, m.Actor.ID)
-			}
+			a.scheduleAutoRemove(ctx, state.known, m)
 		}
 	}
 }
@@ -266,14 +295,19 @@ func (a *KubernetesDockerAdapter) clearRestarting(ctx context.Context, name stri
 	}
 }
 
-// autoRemoves reports whether the container is removed when its run ends.
-func autoRemoves(known map[string]*appsv1.Deployment, id string) bool {
+// Preserve the run observed by the event until deferred removal executes.
+type autoRemoveRunKey struct{}
+
+func (a *KubernetesDockerAdapter) scheduleAutoRemove(ctx context.Context, known map[string]*appsv1.Deployment, m events.Message) {
+	if m.Type != events.ContainerEventType || (m.Action != events.ActionDie && m.Action != events.ActionStop) {
+		return
+	}
 	for _, d := range known {
-		if containerID(d.UID) == id {
-			return d.Annotations[types.AnnotationAutoRemove] == "true"
+		if containerID(d.UID) == m.Actor.ID && d.Annotations[types.AnnotationAutoRemove] == "true" {
+			go a.autoRemove(ctx, m.Actor.ID, d.Annotations[types.AnnotationStartedAt])
+			return
 		}
 	}
-	return false
 }
 
 // attachDrain is how long autoRemove waits for a container's attaches to
@@ -307,7 +341,7 @@ func (a *KubernetesDockerAdapter) attached(id string) bool {
 // autoRemove removes a container whose run ended, as Docker does for one
 // created with AutoRemove: unless a restart ended the run, or the container
 // runs again.
-func (a *KubernetesDockerAdapter) autoRemove(ctx context.Context, id string) {
+func (a *KubernetesDockerAdapter) autoRemove(ctx context.Context, id, startedAt string) {
 	// As Docker does, remove it only once its attaches have sent the run's
 	// output (D2K-051): docker run attaches before it starts the container.
 	for deadline := time.Now().Add(attachDrain); a.attached(id) && time.Now().Before(deadline); {
@@ -317,11 +351,10 @@ func (a *KubernetesDockerAdapter) autoRemove(ctx context.Context, id string) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	// A container being restarted inspects as running.
-	if ctr, err := a.InspectContainer(ctx, id); err == nil && (ctr.State.Running || IsStarting(ctr.State)) {
-		return
-	}
-	if err := a.RemoveContainer(ctx, id); err != nil && !errdefs.IsNotFound(err) {
+	// Removal checks the original run and current owned Pod state under
+	// the same local lock used by direct starts.
+	ctx = context.WithValue(ctx, autoRemoveRunKey{}, startedAt)
+	if err := a.RemoveContainer(ctx, id); err != nil && !errdefs.IsNotFound(err) && !errdefs.IsConflict(err) && !errdefs.IsNotModified(err) {
 		log.Warn().Str("context", "KubernetesAdapter").Str("id", id).Err(err).Msg("Unable to remove a container whose run ended")
 	}
 }
@@ -338,7 +371,7 @@ func (s *eventState) relist(deps []appsv1.Deployment, pods []corev1.Pod, pvcs []
 			kind = watch.Modified
 		}
 		delete(gone, deps[i].Name)
-		for _, m := range deploymentEvents(s.known, kind, &deps[i], now) {
+		for _, m := range s.deploymentChange(kind, &deps[i], now) {
 			if m.Action == events.ActionCreate {
 				msgs = append(msgs, m)
 			} else {
@@ -348,10 +381,15 @@ func (s *eventState) relist(deps []appsv1.Deployment, pods []corev1.Pod, pvcs []
 	}
 	listedPods := map[string]bool{}
 	for i := range pods {
-		listedPods[pods[i].Name] = true
-		died := podEvents(s.known, s.terminations, s.podApp, watch.Modified, &pods[i], now)
+		p := &pods[i]
+		d := s.known[p.Labels["app"]]
+		if d == nil || p.UID == "" {
+			continue
+		}
+		listedPods[string(p.UID)] = true
+		died := podEvents(s.known, s.terminations, s.podApp, watch.Modified, p, now)
 		msgs = append(msgs, died...)
-		msgs = append(msgs, s.restartEvents(pods[i].Labels["app"], pods[i].Name, containerRuns(&pods[i]), len(died) > 0, now)...)
+		msgs = append(msgs, s.restartEvents(d.Name, string(p.UID), containerRuns(d, p), len(died) > 0, now)...)
 	}
 	for name, app := range s.podApp {
 		if listedPods[name] {
@@ -388,6 +426,31 @@ func (s *eventState) relist(deps []appsv1.Deployment, pods []corev1.Pod, pvcs []
 		return nil
 	}
 	return msgs
+}
+
+// Retire the old identity before allowing a same-name successor to receive
+// events. A delayed deletion of the old UID cannot retire the successor.
+func (s *eventState) deploymentChange(kind watch.EventType, d *appsv1.Deployment, now time.Time) []events.Message {
+	prev := s.known[d.Name]
+	if kind == watch.Deleted {
+		if prev == nil || prev.UID != d.UID {
+			return nil
+		}
+		msgs := s.removedEvents(d.Name, now)
+		return append(msgs, deploymentEvents(s.known, kind, d, now)...)
+	}
+	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+		return nil
+	}
+	var msgs []events.Message
+	if prev != nil && prev.UID != d.UID {
+		msgs = append(msgs, s.removedEvents(prev.Name, now)...)
+		msgs = append(msgs, deploymentEvents(s.known, watch.Deleted, prev, now)...)
+		kind = watch.Added
+	} else if prev == nil {
+		kind = watch.Added
+	}
+	return append(msgs, deploymentEvents(s.known, kind, d, now)...)
 }
 
 // deploymentEvents turns a change to a container's Deployment into the
@@ -435,27 +498,29 @@ func deploymentEvents(known map[string]*appsv1.Deployment, kind watch.EventType,
 // goes (D2K-058). podApp remembers each pod's app label, for when it is
 // finally deleted and the event no longer carries one.
 func podEvents(known map[string]*appsv1.Deployment, terminations map[string]int32, podApp map[string]string, kind watch.EventType, p *corev1.Pod, now time.Time) []events.Message {
-	if kind == watch.Deleted {
-		msgs := podLostEvent(known, terminations, p.Labels["app"], p.Name, now)
-		delete(terminations, p.Name)
-		delete(podApp, p.Name)
-		return msgs
-	}
-	podApp[p.Name] = p.Labels["app"]
-	// In back-off the kubelet shows the last crash as Waiting, with the
-	// restart count it had: the count drops by one until the restart.
-	count, prev := terminationCount(p), terminations[p.Name]
-	terminations[p.Name] = max(count, prev)
-	d, ok := known[p.Labels["app"]]
-	if !ok {
+	uid := string(p.UID)
+	d := known[p.Labels["app"]]
+	if uid == "" || d == nil {
 		return nil
 	}
+	if kind == watch.Deleted {
+		msgs := podLostEvent(known, terminations, d.Name, uid, now)
+		delete(terminations, uid)
+		delete(podApp, uid)
+		return msgs
+	}
+	podApp[uid] = d.Name
+	// In back-off the kubelet shows the last crash as Waiting, with the
+	// restart count it had: the count drops by one until the restart.
+	status := targetContainerStatus(p, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers))
+	count, prev := terminationCount(status), terminations[uid]
+	terminations[uid] = max(count, prev)
 	if count <= prev {
 		return podFailedWithoutTermination(d, terminations, p, now)
 	}
 	extra := map[string]string{}
-	if s := p.Status.ContainerStatuses; len(s) > 0 {
-		if t := lastTermination(&s[0]); t != nil {
+	if status != nil {
+		if t := lastTermination(status); t != nil {
 			extra["exitCode"] = strconv.Itoa(int(t.ExitCode))
 		}
 	}
@@ -468,12 +533,12 @@ func podEvents(known map[string]*appsv1.Deployment, terminations map[string]int3
 // sent until the pod is later deleted (docker start replacing it to retry),
 // arriving stale during that next run.
 func podFailedWithoutTermination(d *appsv1.Deployment, terminations map[string]int32, p *corev1.Pod, now time.Time) []events.Message {
-	if !runsAsPod(*d) || p.Status.Phase != corev1.PodFailed || len(p.Status.ContainerStatuses) > 0 || terminations[p.Name] != 0 {
+	if !runsAsPod(*d) || p.Status.Phase != corev1.PodFailed || targetContainerStatus(p, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers)) != nil || terminations[string(p.UID)] != 0 {
 		return nil
 	}
 	// Mark it reported so podLostEvent does not send a second, stale die
 	// when this pod is later deleted.
-	terminations[p.Name] = 1
+	terminations[string(p.UID)] = 1
 	return []events.Message{containerEvent(d, events.ActionDie, now, map[string]string{"exitCode": "137"})}
 }
 
@@ -542,6 +607,12 @@ func (s *eventState) removedEvents(app string, now time.Time) []events.Message {
 			delete(s.stopping, p)
 		}
 	}
+	for uid, owner := range s.podApp {
+		if owner == app {
+			delete(s.podApp, uid)
+			delete(s.terminations, uid)
+		}
+	}
 	if !ok || !runs {
 		return nil
 	}
@@ -550,9 +621,9 @@ func (s *eventState) removedEvents(app string, now time.Time) []events.Message {
 
 // containerRuns reports whether the pod's container is running, in a pod
 // that is not being deleted.
-func containerRuns(p *corev1.Pod) bool {
-	s := p.Status.ContainerStatuses
-	return p.DeletionTimestamp == nil && len(s) > 0 && s[0].State.Running != nil
+func containerRuns(d *appsv1.Deployment, p *corev1.Pod) bool {
+	s := targetContainerStatus(p, workloadContainerName(d.Name, d.Spec.Template.Spec.Containers))
+	return p.DeletionTimestamp == nil && s != nil && s.State.Running != nil
 }
 
 // podLostEvent reports a run-once container's pod ending without ever
@@ -571,15 +642,14 @@ func podLostEvent(known map[string]*appsv1.Deployment, terminations map[string]i
 }
 
 // terminationCount is how many times the pod's container has terminated.
-func terminationCount(p *corev1.Pod) int32 {
-	s := p.Status.ContainerStatuses
-	if len(s) == 0 {
+func terminationCount(s *corev1.ContainerStatus) int32 {
+	if s == nil {
 		return 0
 	}
-	if s[0].State.Terminated != nil {
-		return s[0].RestartCount + 1
+	if s.State.Terminated != nil {
+		return s.RestartCount + 1
 	}
-	return s[0].RestartCount
+	return s.RestartCount
 }
 
 func volumeEvents(volumes map[string]bool, kind watch.EventType, pvc *corev1.PersistentVolumeClaim, now time.Time) []events.Message {
