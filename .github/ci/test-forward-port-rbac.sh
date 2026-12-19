@@ -28,6 +28,14 @@ no_can() {
   fi
 }
 yes_can get replicasets.apps -n d2k
+yes_can list replicasets.apps -n d2k
+yes_can list statefulsets.apps -n d2k
+yes_can list daemonsets.apps -n d2k
+yes_can list jobs.batch -n d2k
+yes_can list cronjobs.batch -n d2k
+yes_can list replicationcontrollers -n d2k
+no_can create statefulsets.apps -n d2k
+no_can list jobs.batch -n kube-system
 no_can update replicasets.apps -n d2k
 no_can get replicasets.apps -n kube-system
 kubectl apply -f deploy/network-isolation-rbac.yaml

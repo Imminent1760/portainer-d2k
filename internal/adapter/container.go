@@ -143,8 +143,8 @@ func validateContainerName(name string) error {
 // required, a Service in the target namespace.
 func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunOptions) (string, []string, error) {
 	defer a.lockIsolation()()
-	a.nameMu.Lock()
-	defer a.nameMu.Unlock()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	if a.isolation != nil {
 		if opts.NetworkMode == "host" || strings.HasPrefix(opts.NetworkMode, "container:") {
 			return "", nil, errdefs.InvalidParameter(fmt.Errorf("network mode %q cannot be isolated", opts.NetworkMode))
@@ -877,8 +877,8 @@ func (a *KubernetesDockerAdapter) killPods(ctx context.Context, d *appsv1.Deploy
 // annotation, so the Deployment, and with it the container ID, is unchanged.
 func (a *KubernetesDockerAdapter) RenameContainer(ctx context.Context, nameOrID, newName string) error {
 	defer a.lockIsolation()()
-	a.nameMu.Lock()
-	defer a.nameMu.Unlock()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	d, err := a.readContainerDeployment(ctx, nameOrID)
 	if err != nil {
 		return err

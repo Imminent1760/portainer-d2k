@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -326,39 +325,16 @@ func (a *KubernetesDockerAdapter) volumeClaim(ctx context.Context, name string) 
 
 // RemoveVolume implements docker volume rm.
 func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string) error {
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	pvc, err := a.volumeClaim(ctx, name)
 	if err != nil {
 		return err
 	}
 	claim := pvc.Name
 
-	// As in Docker, a volume a container uses, even a stopped one, stays.
-	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("unable to list deployments: %w", err)
-	}
-	var users []string
-	for _, d := range deployments.Items {
-		if slices.ContainsFunc(d.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool {
-			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim
-		}) {
-			users = append(users, containerID(d.UID))
-		}
-	}
-	// A native Pod may use the claim even without a Deployment.
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("unable to list pods: %w", err)
-	}
-	for _, p := range pods.Items {
-		if slices.ContainsFunc(p.Spec.Volumes, func(v corev1.Volume) bool {
-			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim
-		}) {
-			users = append(users, p.Name)
-		}
-	}
-	if len(users) > 0 {
-		return errdefs.Conflict(fmt.Errorf("remove %s: volume is in use - [%s]", name, strings.Join(users, ", ")))
+	if err := a.ensureResourceUnused(ctx, "volume", claim); err != nil {
+		return err
 	}
 
 	options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion}}

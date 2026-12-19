@@ -81,8 +81,9 @@ type KubernetesDockerAdapter struct {
 	// within this adapter. Kubernetes still has no cross-object transaction.
 	directRunMu sync.Mutex
 
-	// Serialize Docker-visible name reservations by this adapter instance.
-	nameMu sync.Mutex
+	// Serialize name reservations and resource reference creation/removal
+	// by this adapter instance.
+	workloadMu sync.Mutex
 
 	// dryRunPod submits a pod as a server-side dry run (checkAdmission). Nil
 	// skips the check: NewWithClient's fake clientset would store the pod.

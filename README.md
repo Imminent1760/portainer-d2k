@@ -451,12 +451,13 @@ Each release publishes a versioned image (`portainer/d2k:<version>`) and a GitHu
 
 Both modes use a namespace-scoped Role and a ClusterRole (below).
 
-Run one active d2k API writer per managed namespace, including during upgrades. Name reservation and direct-run/copy serialization are local to an adapter instance; they do not form a distributed transaction across overlapping daemon instances or native Kubernetes writers. Native workloads should use a separate namespace. Ambiguous Docker-visible names are refused rather than resolved arbitrarily.
+Run one active d2k API writer per managed namespace, including during upgrades. Name reservation and direct-run/copy serialization are local to an adapter instance; they do not form a distributed transaction across overlapping daemon instances or native Kubernetes writers. Native workloads should use a separate namespace. Ambiguous Docker-visible names are refused rather than resolved arbitrarily. Removal checks existing Pods and built-in workload templates, including stopped workloads and retained ReplicaSets. These are observed-reference checks, not an atomic guarantee against other API writers or arbitrary custom controllers.
 
 | Resource | Verbs |
 |---|---|
 | deployments | get, list, watch, create, update, patch, delete |
-| replicasets | get _(verify Pod controller ownership for exec, attach, logs and stats)_ |
+| replicasets | get, list _(verify Pod ownership and resource references)_ |
+| statefulsets, daemonsets, jobs, cronjobs, replicationcontrollers | list _(protect referenced volumes, secrets and configs)_ |
 | pods | get, list, watch, create, delete |
 | pods/log | get |
 | pods/exec, pods/attach | create |

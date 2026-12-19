@@ -332,8 +332,8 @@ type swarmServiceSpec struct {
 // plus a LoadBalancer Service if ports are published.
 func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body io.Reader) (map[string]any, error) {
 	defer a.lockIsolation()()
-	a.nameMu.Lock()
-	defer a.nameMu.Unlock()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	if err := a.reconcileIsolationLocked(ctx); err != nil {
 		return nil, err
 	}
@@ -1103,6 +1103,8 @@ func (a *KubernetesDockerAdapter) SwarmInspectService(ctx context.Context, id st
 // When provided, the Docker version index must still identify the observed spec.
 func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader, version ...uint64) error {
 	defer a.lockIsolation()()
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
 	}
@@ -1664,6 +1666,8 @@ func (a *KubernetesDockerAdapter) SwarmInspectSecret(ctx context.Context, id str
 
 // SwarmDeleteSecret deletes a Secret.
 func (a *KubernetesDockerAdapter) SwarmDeleteSecret(ctx context.Context, id string) error {
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	secrets, err := a.client.CoreV1().Secrets(a.namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
 	})
@@ -1675,6 +1679,9 @@ func (a *KubernetesDockerAdapter) SwarmDeleteSecret(ctx context.Context, id stri
 			continue
 		}
 		if swarmID(string(s.UID)) == id || s.Name == id || swarmObjectName(s.ObjectMeta) == id {
+			if err := a.ensureResourceUnused(ctx, "secret", s.Name); err != nil {
+				return err
+			}
 			return a.client.CoreV1().Secrets(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}})
 		}
 	}
@@ -1774,6 +1781,8 @@ func (a *KubernetesDockerAdapter) SwarmInspectConfig(ctx context.Context, id str
 
 // SwarmDeleteConfig deletes a ConfigMap.
 func (a *KubernetesDockerAdapter) SwarmDeleteConfig(ctx context.Context, id string) error {
+	a.workloadMu.Lock()
+	defer a.workloadMu.Unlock()
 	cms, err := a.client.CoreV1().ConfigMaps(a.namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
 	})
@@ -1785,6 +1794,9 @@ func (a *KubernetesDockerAdapter) SwarmDeleteConfig(ctx context.Context, id stri
 			continue
 		}
 		if swarmID(string(c.UID)) == id || c.Name == id || swarmObjectName(c.ObjectMeta) == id {
+			if err := a.ensureResourceUnused(ctx, "config", c.Name); err != nil {
+				return err
+			}
 			return a.client.CoreV1().ConfigMaps(a.namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}})
 		}
 	}
