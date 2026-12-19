@@ -14,7 +14,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/remotecommand"
 
@@ -83,7 +82,7 @@ func TestStopOnDeathIgnoresOtherEvents(t *testing.T) {
 // runs once may exit before it is ever seen running: the attach must still
 // end, with its output, instead of waiting for it to run.
 func TestWaitUntilStartedSeesARunThatEnded(t *testing.T) {
-	client := fake.NewClientset()
+	client := newFakeCluster()
 	a := adapter.NewWithClient(client, "d2k")
 	ctx := context.Background()
 	if _, _, err := a.CreateContainer(ctx, adapter.RunOptions{Name: "job", Image: "busybox", RestartPolicy: "no"}); err != nil {
@@ -94,20 +93,41 @@ func TestWaitUntilStartedSeesARunThatEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	startDone := make(chan error, 1)
 	go func() {
-		_ = a.StartContainer(ctx, "job")
-		pods, _ := client.CoreV1().Pods("d2k").List(ctx, metav1.ListOptions{LabelSelector: "app=job"})
+		if err := a.StartContainer(ctx, "job"); err != nil {
+			startDone <- err
+			return
+		}
+		pods, err := client.CoreV1().Pods("d2k").List(ctx, metav1.ListOptions{LabelSelector: "app=job"})
+		if err != nil {
+			startDone <- err
+			return
+		}
 		for _, p := range pods.Items {
 			p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+				Name: p.Spec.Containers[0].Name,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 			}}}
-			_, _ = client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{})
+			if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
+				startDone <- err
+				return
+			}
 		}
+		startDone <- nil
 	}()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	running, ok := waitUntilStarted(waitCtx, a, before.ID, before.State.StartedAt)
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-waitCtx.Done():
+		t.Fatal("start did not finish")
+	}
 	if !ok || running {
 		t.Fatalf("waitUntilStarted = running %v, ok %v; want a run that ended", running, ok)
 	}
@@ -116,7 +136,7 @@ func TestWaitUntilStartedSeesARunThatEnded(t *testing.T) {
 // A resize applies to the container's TTY, whoever is attached: when one of
 // two attaches ends, the other still gets the next size.
 func TestResizeReachesTheRemainingAttach(t *testing.T) {
-	a := adapter.NewWithClient(fake.NewClientset(), "d2k")
+	a := adapter.NewWithClient(newFakeCluster(), "d2k")
 	ctx := context.Background()
 	if _, _, err := a.CreateContainer(ctx, adapter.RunOptions{Name: "sh", Image: "busybox", Tty: true, Stdin: true}); err != nil {
 		t.Fatal(err)
@@ -194,6 +214,7 @@ func TestAttachSendsTheOutputOfARunThatEnded(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -250,6 +271,7 @@ func TestAttachSendsTheOutputOfARemovedRun(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -274,7 +296,7 @@ func TestAttachSendsTheOutputOfARemovedRun(t *testing.T) {
 // cannot be created, the attach must not take the container for a new run
 // that already ended: it would send nothing and end.
 func TestWaitUntilStartedWhileTheNewRunHasNoPod(t *testing.T) {
-	client := fake.NewClientset()
+	client := newFakeCluster()
 	a := adapter.NewWithClient(client, "d2k")
 	ctx := context.Background()
 	if _, _, err := a.CreateContainer(ctx, adapter.RunOptions{Name: "job", Image: "busybox", RestartPolicy: "no"}); err != nil {
@@ -289,6 +311,7 @@ func TestWaitUntilStartedWhileTheNewRunHasNoPod(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 3, StartedAt: metav1.Now(), FinishedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {
@@ -341,6 +364,7 @@ func TestStdinAttachSendsTheOutputOfARunThatEndedFirst(t *testing.T) {
 		for _, p := range obj.(*corev1.PodList).Items {
 			if p.Status.Phase == corev1.PodRunning {
 				p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+					Name: p.Spec.Containers[0].Name,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, StartedAt: metav1.Now(), FinishedAt: metav1.Now()}},
 				}}}
 				_ = client.Tracker().Update(podsGVR, &p, "d2k")
@@ -372,6 +396,7 @@ func TestStdinAttachSendsTheOutputOfARunThatEndedFirst(t *testing.T) {
 	}
 	p := pods.Items[0]
 	p.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: p.Spec.Containers[0].Name,
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
 	}}}
 	if _, err := client.CoreV1().Pods("d2k").UpdateStatus(ctx, &p, metav1.UpdateOptions{}); err != nil {

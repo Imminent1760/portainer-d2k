@@ -273,3 +273,20 @@ func TestLogFollowRejectsReplacementPod(t *testing.T) {
 		t.Fatal("log follow accepted a replacement Pod")
 	}
 }
+
+func TestWaitForContainerStartedDoesNotWaitForTerminalPod(t *testing.T) {
+	a, client := newTestAdapter(t)
+	for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed} {
+		t.Run(string(phase), func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "ended", Namespace: testNamespace, UID: "ended"},
+				Status:     corev1.PodStatus{Phase: phase},
+			}
+			client.ClearActions()
+			got, err := a.waitForContainerStarted(context.Background(), pod, "web", time.Second)
+			if err != nil || got != pod || len(client.Actions()) != 0 {
+				t.Fatalf("terminal pod was polled: %v, %v, actions %v", got, err, client.Actions())
+			}
+		})
+	}
+}

@@ -211,6 +211,9 @@ func (a *KubernetesDockerAdapter) stillRunning(ctx context.Context, original *co
 // returned as is, so the kubelet's error passes through as before.
 func (a *KubernetesDockerAdapter) waitForContainerStarted(ctx context.Context, pod *corev1.Pod, target string, timeout time.Duration) (*corev1.Pod, error) {
 	waiting := func(p *corev1.Pod) bool {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			return false
+		}
 		s := targetContainerStatus(p, target)
 		if s == nil {
 			return !slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
