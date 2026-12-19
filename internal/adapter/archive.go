@@ -50,21 +50,15 @@ const copiedFilesVolume = "copied-files"
 // by the container's Deployment and mounted read-only at their paths, with
 // their modes; their owners are not kept.
 func (a *KubernetesDockerAdapter) CopyToContainer(ctx context.Context, nameOrID, dir string, archive io.Reader) error {
-	name, err := a.resolveDeploymentName(ctx, nameOrID)
+	d, err := a.readContainerDeployment(ctx, nameOrID)
 	if err != nil {
 		return err
 	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, name, metav1GetOptions())
+	ctx, err = a.pinStandaloneMutation(ctx, d, nameOrID)
 	if err != nil {
-		return fmt.Errorf("unable to get deployment %q: %w", name, err)
+		return err
 	}
-	// The name can be reused between resolution and the GET. A Docker ID
-	// must still resolve to the same UID, never merely the same name.
-	identity := strings.TrimPrefix(nameOrID, "/")
-	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue ||
-		(identity != dockerName(*d) && !strings.HasPrefix(containerID(d.UID), identity)) {
-		return errdefs.Conflict(errors.New("container identity changed during copy"))
-	}
+	name := d.Name
 	if err := a.checkCopyStopped(ctx, d); err != nil {
 		return err
 	}

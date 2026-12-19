@@ -248,23 +248,6 @@ func (a *KubernetesDockerAdapter) waitForContainerStarted(ctx context.Context, p
 	return pod, nil
 }
 
-// readContainerDeployment verifies a name or ID still resolves to the managed workload.
-func (a *KubernetesDockerAdapter) readContainerDeployment(ctx context.Context, name string) (*appsv1.Deployment, error) {
-	resolved, err := a.resolveDeploymentName(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
-	}
-	ref := strings.TrimPrefix(name, "/")
-	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil || ref == "" || (dockerName(*d) != ref && !strings.HasPrefix(containerID(d.UID), ref)) {
-		return nil, errdefs.Conflict(fmt.Errorf("container %q changed during resolution", name))
-	}
-	return d, nil
-}
-
 // Recheck both identities before a name-addressed subresource request.
 // Kubernetes exec, attach and logs have no atomic UID precondition.
 func (a *KubernetesDockerAdapter) verifyReadPod(ctx context.Context, d *appsv1.Deployment, pod *corev1.Pod) error {

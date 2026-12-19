@@ -76,7 +76,11 @@ func TestResolveDeploymentName(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.nameOrID, func(t *testing.T) {
-			got, err := a.resolveDeploymentName(context.Background(), tt.nameOrID)
+			d, err := a.readContainerDeployment(context.Background(), tt.nameOrID)
+			got := ""
+			if d != nil {
+				got = d.Name
+			}
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("resolveDeploymentName(%q) = %q, want error", tt.nameOrID, got)
@@ -108,7 +112,7 @@ func TestResolveAmbiguousIDPrefix(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err := a.resolveDeploymentName(context.Background(), containerID(k8stypes.UID(uids[0]))[:1])
+	_, err := a.readContainerDeployment(context.Background(), containerID(k8stypes.UID(uids[0]))[:1])
 	if !errdefs.IsInvalidParameter(err) {
 		t.Fatalf("ambiguous prefix error = %v, want invalid parameter", err)
 	}
@@ -1613,5 +1617,18 @@ func TestKillRunOncePodsPreservesForeignOwner(t *testing.T) {
 	pods, err = client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db"))
 	if err != nil || len(pods.Items) != 1 || pods.Items[0].UID != p.UID {
 		t.Fatalf("expected only the foreign pod to remain: %v, %v", pods, err)
+	}
+}
+
+func TestResolveAmbiguousDockerName(t *testing.T) {
+	one := deployment("web", "uid-one", managed())
+	two := deployment("other", "uid-two", managed())
+	two.Annotations = map[string]string{types.AnnotationDockerName: "web"}
+	a, _ := newTestAdapter(t, one, two)
+	if _, err := a.readContainerDeployment(context.Background(), "web"); !errdefs.IsConflict(err) {
+		t.Fatalf("duplicate name resolved: %v", err)
+	}
+	if got, err := a.readContainerDeployment(context.Background(), containerID(one.UID)); err != nil || got.UID != one.UID {
+		t.Fatalf("exact ID resolution failed: %v, %v", got, err)
 	}
 }

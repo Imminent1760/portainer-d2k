@@ -440,21 +440,18 @@ func (a *KubernetesDockerAdapter) changeIsolatedMembership(ctx context.Context, 
 		return errdefs.InvalidParameter(err)
 	}
 	name := names[0]
-	resolved, err := a.resolveDeploymentName(ctx, containerRef)
+	original, err := a.readContainerDeployment(ctx, containerRef)
 	if err != nil {
 		return err
 	}
+	resolved := original.Name
 	api := a.client.AppsV1().Deployments(a.namespace)
-	original, err := api.Get(ctx, resolved, metav1GetOptions())
-	if err != nil {
-		return err
-	}
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		d, err := api.Get(ctx, resolved, metav1GetOptions())
 		if err != nil {
 			return err
 		}
-		if d.UID != original.UID || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+		if d.UID != original.UID || d.DeletionTimestamp != nil || d.Labels[isolationMemberLabel] != original.Labels[isolationMemberLabel] || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
 			return fmt.Errorf("workload identity changed")
 		}
 		if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {

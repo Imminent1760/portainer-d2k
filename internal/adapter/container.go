@@ -490,14 +490,11 @@ func (a *KubernetesDockerAdapter) ListContainers(ctx context.Context, all bool) 
 // for ever", which Kubernetes has no equivalent of), the pods keep theirs.
 // -t 0 gives 1 s, as rm -f does: see stopGracePeriod.
 func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string, timeout *int) error {
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return err
 	}
-	d, getErr := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if getErr != nil {
-		return getErr
-	}
+	resolved := d.Name
 	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
@@ -518,7 +515,7 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	// As Docker's stop does, return once the container has stopped: compose
 	// starts its replacement, on the same volumes, right after.
 	grace := int64(corev1.DefaultTerminationGracePeriodSeconds)
-	if getErr == nil && d.Spec.Template.Spec.TerminationGracePeriodSeconds != nil {
+	if d.Spec.Template.Spec.TerminationGracePeriodSeconds != nil {
 		grace = *d.Spec.Template.Spec.TerminationGracePeriodSeconds
 	}
 	if timeout != nil && *timeout >= 0 {
@@ -569,14 +566,11 @@ func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name strin
 	if err != nil {
 		return err
 	}
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return err
 	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if err != nil {
-		return fmt.Errorf("unable to get deployment %q: %w", resolved, err)
-	}
+	resolved := d.Name
 	if err := validateStoredDockerHealth(d); err != nil {
 		return err
 	}
@@ -692,14 +686,11 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 	// As in Docker, a client that goes away does not cancel the restart: a
 	// stop without its start would leave the container stopped (D2K-083).
 	ctx = context.WithoutCancel(ctx)
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return err
 	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
+	resolved := d.Name
 	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
@@ -729,17 +720,11 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	defer a.lockIsolation()()
 	a.directRunMu.Lock()
 	defer a.directRunMu.Unlock()
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	d, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return err
 	}
-
-	// Refuse to remove containers that back a swarm service — the same guard
-	// Docker Swarm applies: "cannot remove a running container that is managed by swarm".
-	d, getErr := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if getErr != nil {
-		return fmt.Errorf("unable to resolve container identity: %w", getErr)
-	}
+	resolved := d.Name
 	ctx, err = a.pinStandaloneMutation(ctx, d, name)
 	if err != nil {
 		return err
@@ -889,12 +874,7 @@ func (a *KubernetesDockerAdapter) killPods(ctx context.Context, d *appsv1.Deploy
 // RenameContainer implements docker rename. The Docker name lives in an
 // annotation, so the Deployment, and with it the container ID, is unchanged.
 func (a *KubernetesDockerAdapter) RenameContainer(ctx context.Context, nameOrID, newName string) error {
-	resolved, err := a.resolveDeploymentName(ctx, nameOrID)
-	if err != nil {
-		return err
-	}
-
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
+	d, err := a.readContainerDeployment(ctx, nameOrID)
 	if err != nil {
 		return err
 	}
@@ -1159,55 +1139,71 @@ func (a *KubernetesDockerAdapter) ownService(ctx context.Context, name string, d
 
 // --- name/ID resolution ---
 
-func (a *KubernetesDockerAdapter) resolveDeploymentName(ctx context.Context, nameOrID string) (string, error) {
+// Resolve the Deployment and its UID in the same read. Never resolve a name
+// to a string and then bind an operation to whichever object has that name.
+func (a *KubernetesDockerAdapter) readContainerDeployment(ctx context.Context, nameOrID string) (*appsv1.Deployment, error) {
 	nameOrID = strings.TrimPrefix(nameOrID, "/")
-	// Deferred operations may use the original Kubernetes name after Docker
-	// rename. Only an already-pinned operation may resolve that internal name.
-	if fence, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok && nameOrID == fence.name {
-		return fence.name, nil
-	}
-	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, nameOrID, metav1GetOptions())
-	if err == nil && d.Labels[types.LabelManagedBy] == types.LabelManagedByValue && dockerName(*d) == nameOrID {
-		return nameOrID, nil
-	}
-	if err != nil && !errors.IsNotFound(err) {
-		return "", fmt.Errorf("unable to look up container %q: %w", nameOrID, err)
+	// A pinned lifecycle operation follows its original identity.
+	if fence, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok {
+		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, fence.name, metav1GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if d.UID != fence.uid || d.Labels[isolationMemberLabel] != fence.token || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil {
+			return nil, errdefs.Conflict(fmt.Errorf("workload identity changed during lifecycle operation"))
+		}
+		return d, nil
 	}
 	if nameOrID == "" {
-		return "", errdefs.NotFound(fmt.Errorf("container name or ID is empty"))
+		return nil, errdefs.NotFound(fmt.Errorf("container name or ID is empty"))
 	}
 	list, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
 	if err != nil {
-		return "", fmt.Errorf("unable to list deployments: %w", err)
+		return nil, fmt.Errorf("unable to list deployments: %w", err)
 	}
-	// As in Docker: a full ID or an exact name, else a unique ID prefix.
-	var byPrefix []string
-	for _, d := range list.Items {
+	// As in Docker: a full ID or exact name, else a unique ID prefix.
+	// Check all exact matches, including aliases created by rename.
+	var exact, byPrefix []*appsv1.Deployment
+	for i := range list.Items {
+		d := &list.Items[i]
+		if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil {
+			continue
+		}
 		id := containerID(d.UID)
-		if id == nameOrID || dockerName(d) == nameOrID {
-			return d.Name, nil
+		if id == nameOrID || dockerName(*d) == nameOrID {
+			exact = append(exact, d)
+		} else if strings.HasPrefix(id, nameOrID) {
+			byPrefix = append(byPrefix, d)
 		}
-		if strings.HasPrefix(id, nameOrID) {
-			byPrefix = append(byPrefix, d.Name)
-		}
+	}
+	if len(exact) > 1 {
+		return nil, errdefs.Conflict(fmt.Errorf("ambiguous container reference: %s", nameOrID))
+	}
+	if len(exact) == 1 {
+		return exact[0], nil
 	}
 	switch len(byPrefix) {
 	case 1:
 		return byPrefix[0], nil
 	case 0:
+		return nil, errdefs.NotFound(fmt.Errorf("container %q not found", nameOrID))
 	default:
-		return "", errdefs.InvalidParameter(fmt.Errorf("multiple IDs found with provided prefix: %s", nameOrID))
+		return nil, errdefs.InvalidParameter(fmt.Errorf("multiple IDs found with provided prefix: %s", nameOrID))
 	}
-	return "", errdefs.NotFound(fmt.Errorf("container %q not found", nameOrID))
 }
 
 // --- scale helper ---
 
 func (a *KubernetesDockerAdapter) scaleDeployment(ctx context.Context, name string, replicas int32) error {
-	resolved, err := a.resolveDeploymentName(ctx, name)
+	original, err := a.readContainerDeployment(ctx, name)
 	if err != nil {
 		return err
 	}
+	ctx, err = a.pinIsolationMutation(ctx, original, name)
+	if err != nil {
+		return err
+	}
+	resolved := original.Name
 
 	for attempt := 0; attempt < 5; attempt++ {
 		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
@@ -1936,10 +1932,15 @@ func (a *KubernetesDockerAdapter) ConnectNetwork(ctx context.Context, networkNam
 	if a.isolation != nil {
 		return a.changeIsolatedMembership(ctx, networkNameOrID, containerNameOrID, connect)
 	}
-	resolved, err := a.resolveDeploymentName(ctx, containerNameOrID)
+	original, err := a.readContainerDeployment(ctx, containerNameOrID)
 	if err != nil {
 		return err
 	}
+	ctx, err = a.pinStandaloneMutation(ctx, original, containerNameOrID)
+	if err != nil {
+		return err
+	}
+	resolved := original.Name
 
 	name := strings.TrimPrefix(networkNameOrID, networkIDForName("", a.namespace))
 
