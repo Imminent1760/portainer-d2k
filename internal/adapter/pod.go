@@ -56,6 +56,10 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 	// Serialize direct-Pod starts against other starts, membership changes,
 	// and removal in isolation mode. Do not hold the lock during waitForStart.
 	defer a.lockIsolation()()
+	ctx, err := a.pinIsolationMutation(ctx, d, dockerName(*d))
+	if err != nil {
+		return err
+	}
 	if err := a.verifyIsolationPodTemplate(ctx, d); err != nil {
 		return err
 	}
@@ -88,7 +92,7 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 		},
 		Spec: tmpl.Spec,
 	}
-	if err := a.verifyIsolationMutation(ctx); err != nil {
+	if err := a.verifyIsolationPodTemplate(ctx, d); err != nil {
 		return err
 	}
 	_, err = pods.Create(ctx, pod, metav1.CreateOptions{})
@@ -111,7 +115,7 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 			return getErr
 		}
 		pod.Name = truncate(d.Name, 57) + "-" + rand.String(5)
-		if err := a.verifyIsolationMutation(ctx); err != nil {
+		if err := a.verifyIsolationPodTemplate(ctx, d); err != nil {
 			return err
 		}
 		_, err = pods.Create(ctx, pod, metav1.CreateOptions{})

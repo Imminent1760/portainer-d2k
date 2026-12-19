@@ -66,7 +66,11 @@ func (a *KubernetesDockerAdapter) MigrateLegacyObjects(ctx context.Context, swar
 				updates[types.AnnotationExitCode] = ptr("0")
 			}
 		}
-		if err := a.annotate(ctx, d.Name, updates); err != nil {
+		operationCtx, err := a.pinIsolationMutation(ctx, &d, dockerName(d))
+		if err == nil {
+			err = a.annotate(operationCtx, d.Name, updates)
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("unable to migrate container %q: %w", name, err))
 			continue
 		}

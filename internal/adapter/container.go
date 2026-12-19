@@ -639,6 +639,9 @@ func (a *KubernetesDockerAdapter) stopFailedRun(ctx context.Context, name string
 	if err != nil {
 		return
 	}
+	if _, err := a.pinIsolationMutation(ctx, d, name); err != nil {
+		return
+	}
 	if list, err := a.lifecyclePods(ctx, d); err == nil {
 		grace := int64(0)
 		for _, p := range list.Items {
@@ -673,15 +676,13 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 	if err != nil {
 		return err
 	}
-	if a.isolation != nil {
-		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		ctx, err = a.pinIsolationMutation(ctx, d, name)
-		if err != nil {
-			return err
-		}
+	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	if err != nil {
+		return err
 	}
 	// Recorded on the container, not in d2k: another d2k, as in a rollout,
 	// sees it, and finishes the restart if this one stops before the start.
@@ -1103,6 +1104,11 @@ func (a *KubernetesDockerAdapter) ownService(ctx context.Context, name, deployme
 
 func (a *KubernetesDockerAdapter) resolveDeploymentName(ctx context.Context, nameOrID string) (string, error) {
 	nameOrID = strings.TrimPrefix(nameOrID, "/")
+	// Deferred operations may use the original Kubernetes name after Docker
+	// rename. Only an already-pinned operation may resolve that internal name.
+	if fence, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok && nameOrID == fence.name {
+		return fence.name, nil
+	}
 	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, nameOrID, metav1GetOptions())
 	if err == nil && d.Labels[types.LabelManagedBy] == types.LabelManagedByValue && dockerName(*d) == nameOrID {
 		return nameOrID, nil

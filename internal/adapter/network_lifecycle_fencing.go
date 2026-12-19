@@ -26,14 +26,16 @@ type isolationMutationIdentity struct {
 	token string
 }
 
+// Pin workload identity in both networking modes; isolated workloads also
+// require the current lease and membership token.
 func (a *KubernetesDockerAdapter) pinIsolationMutation(ctx context.Context, d *appsv1.Deployment, ref string) (context.Context, error) {
-	if a.isolation == nil {
-		return ctx, nil
-	}
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return ctx, err
 	}
-	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[isolationMemberLabel] == "" || d.Labels[isolationMemberLabel] != d.Spec.Template.Labels[isolationMemberLabel] || d.DeletionTimestamp != nil {
+	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.DeletionTimestamp != nil {
+		return ctx, errdefs.Conflict(fmt.Errorf("workload %q has no valid managed identity", d.Name))
+	}
+	if a.isolation != nil && (d.Labels[isolationMemberLabel] == "" || d.Labels[isolationMemberLabel] != d.Spec.Template.Labels[isolationMemberLabel]) {
 		return ctx, errdefs.Conflict(fmt.Errorf("workload %q has no valid isolation identity", d.Name))
 	}
 	if old, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok {
@@ -53,9 +55,6 @@ func (a *KubernetesDockerAdapter) pinIsolationMutation(ctx context.Context, d *a
 // Update itself carries resourceVersion; Pod DELETE has its own preconditions.
 // There is still no atomic cross-object transaction in Kubernetes.
 func (a *KubernetesDockerAdapter) verifyIsolationMutation(ctx context.Context) error {
-	if a.isolation == nil {
-		return nil
-	}
 	if err := a.checkIsolationLease(ctx); err != nil {
 		return err
 	}
@@ -142,9 +141,6 @@ func (a *KubernetesDockerAdapter) CheckNetworkIsolation(ctx context.Context) err
 // A direct Pod is built from a particular template, not just a workload
 // name. Re-check the template after the local start serialization boundary.
 func (a *KubernetesDockerAdapter) verifyIsolationPodTemplate(ctx context.Context, expected *appsv1.Deployment) error {
-	if a.isolation == nil {
-		return nil
-	}
 	if err := a.verifyIsolationMutation(ctx); err != nil {
 		return err
 	}

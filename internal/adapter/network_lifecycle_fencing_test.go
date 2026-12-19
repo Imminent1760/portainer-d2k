@@ -96,3 +96,42 @@ func TestIsolationLifecyclePodOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestFlatLifecycleConflictCannotRebindWorkload(t *testing.T) {
+	ctx := context.Background()
+	old := deployment("web", "old-uid", managed())
+	old.ResourceVersion = "1"
+	old.Spec.Replicas = ptr(int32(0))
+	a, client := newTestAdapter(t, old)
+	replacement := old.DeepCopy()
+	replacement.UID, replacement.ResourceVersion = "new-uid", "2"
+	resource := appsv1.SchemeGroupVersion.WithResource("deployments")
+	updates := 0
+	client.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates != 1 {
+			return false, nil, nil
+		}
+		if err := client.Tracker().Update(resource, replacement, testNamespace); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(resource.GroupResource(), old.Name, fmt.Errorf("workload recreated"))
+	})
+	if err := a.scaleDeployment(ctx, "web", 1); err == nil || updates != 1 {
+		t.Fatalf("stale scaling retry: %v, updates %d", err, updates)
+	}
+	pinned, err := a.pinIsolationMutation(ctx, old, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.annotate(pinned, old.Name, map[string]*string{types.AnnotationRestarting: ptr("stale")}); err == nil {
+		t.Fatal("stale deferred annotation accepted")
+	}
+	if err := a.verifyIsolationPodTemplate(pinned, old); err == nil {
+		t.Fatal("stale direct Pod template accepted")
+	}
+	current, err := client.AppsV1().Deployments(testNamespace).Get(ctx, old.Name, metav1.GetOptions{})
+	if err != nil || current.UID != replacement.UID || current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
+		t.Fatalf("replacement workload mutated: %v %v", current, err)
+	}
+}
