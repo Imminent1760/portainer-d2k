@@ -6,6 +6,7 @@ on:
       - feature/network-isolation-1.3.1
       - feature/healthchecks-1.3.1
       - integration/1.3.1
+      - qualification/1.3.1-faults
   workflow_dispatch:
 
 permissions:

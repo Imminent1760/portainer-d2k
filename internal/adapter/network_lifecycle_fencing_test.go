@@ -280,3 +280,33 @@ func TestDirectStartFenceComparesQuantityValues(t *testing.T) {
 		t.Fatalf("changed quantity accepted: %v", err)
 	}
 }
+
+func TestAutoRemoveAlreadyRemovedPinnedRun(t *testing.T) {
+	ctx := context.Background()
+	old := deployment("job", "original-uid", managed())
+	a, client := newTestAdapter(t, old)
+	pinned, err := a.pinStandaloneMutation(ctx, old, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployments := client.AppsV1().Deployments(testNamespace)
+	if err := deployments.Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A concurrent event-driven removal can finish before stop's final cleanup.
+	if err := a.removeFinishedRun(pinned, containerID(old.UID), "original-run"); err != nil {
+		t.Fatalf("already removed original run: %v", err)
+	}
+	next := old.DeepCopy()
+	next.UID = "successor-uid"
+	if _, err := deployments.Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.removeFinishedRun(pinned, containerID(old.UID), "original-run"); !errdefs.IsConflict(err) {
+		t.Fatalf("replacement must remain a conflict: %v", err)
+	}
+	current, err := deployments.Get(ctx, next.Name, metav1.GetOptions{})
+	if err != nil || current.UID != next.UID || current.DeletionTimestamp != nil {
+		t.Fatalf("replacement was not preserved: %v, %v", current, err)
+	}
+}
