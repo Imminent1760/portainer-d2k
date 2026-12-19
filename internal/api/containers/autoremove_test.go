@@ -138,10 +138,10 @@ func TestAutoRemoveStop(t *testing.T) {
 	a := adapter.NewWithClient(client, "d2k")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	kubeletStops(ctx, client)
 	go a.RecordEvents(ctx)
 	h := NewHandler(a)
 	runRemovable(t, ctx, client, a, h, "job")
-	kubeletStops(ctx, client)
 
 	rec := httptest.NewRecorder()
 	h.Stop(rec, httptest.NewRequest("POST", "/containers/job/stop", nil).WithContext(ctx))
@@ -161,10 +161,10 @@ func TestAutoRemoveRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	kubeletRuns(ctx, client)
+	kubeletStops(ctx, client)
 	go a.RecordEvents(ctx)
 	h := NewHandler(a)
 	runRemovable(t, ctx, client, a, h, "job")
-	kubeletStops(ctx, client)
 
 	rec := httptest.NewRecorder()
 	h.Restart(rec, httptest.NewRequest("POST", "/containers/job/restart", nil).WithContext(ctx))
