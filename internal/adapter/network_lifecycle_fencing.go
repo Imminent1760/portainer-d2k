@@ -159,7 +159,6 @@ func (a *KubernetesDockerAdapter) verifyIsolationPodTemplate(ctx context.Context
 	return a.checkIsolationLease(ctx)
 }
 
-
 // deleteUnchangedDeployment retries resource-version conflicts caused by native
 // status updates, not a concurrent change to the workload or its ownership.
 func (a *KubernetesDockerAdapter) deleteUnchangedDeployment(ctx context.Context, expected *appsv1.Deployment) error {

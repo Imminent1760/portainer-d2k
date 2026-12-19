@@ -27,7 +27,8 @@ services:
       MYSQL_PASSWORD: ghost
       MYSQL_ROOT_PASSWORD: rootpass
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpass"]
+      test: ["CMD", "mysql", "--protocol=TCP", "-h", "127.0.0.1", "-ughost", "-pghost", "ghost", "-e", "SELECT 1"]
+      start_period: 90s
       interval: 5s
       timeout: 5s
       retries: 20

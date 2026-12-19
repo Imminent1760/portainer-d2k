@@ -19,11 +19,8 @@ import http.cookiejar
 import json
 import os
 import shlex
-import shutil
-import ssl
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -42,7 +39,7 @@ ENV = dict(os.environ, DOCKER_HOST=STANDALONE, DOCKER_TLS_VERIFY="1", DOCKER_CER
 COMPOSE = shlex.split(os.environ.get("COMPOSE_CMD", "docker compose"))
 
 
-def sh(*args, timeout=60, env=ENV, cwd=None, check=False):
+def sh(*args, timeout=60, env=ENV, cwd=None):
     return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
@@ -125,14 +122,18 @@ class PortForward:
         out = kubectl("-n", NS, "get", "deploy", "-l",
                       f"com.docker.compose.project={self.project},com.docker.compose.service={self.service}",
                       "-o", "name")
-        names = [l for l in out.stdout.splitlines() if l.strip()]
+        if out.returncode:
+            raise RuntimeError(out.stderr)
+        names = out.stdout.split()
+        if len(names) > 1:
+            raise RuntimeError(f"ambiguous deployment for {self.project}/{self.service}: {names}")
         return names[0] if names else f"deploy/{self.project}-{self.service}-1"
 
     def _spawn(self):
         target = self._resolve()
         self.proc = subprocess.Popen(
             ["kubectl", "--context", CONTEXT, "-n", NS, "port-forward", target,
-             f"{self.local_port}:{self.remote_port}"],
+             "--address", "127.0.0.1", f"{self.local_port}:{self.remote_port}"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def __enter__(self):
@@ -171,6 +172,7 @@ class PortForward:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
 
 
 class Result:
@@ -201,12 +203,15 @@ def default_recreate(app, r):
     if changed == original:
         return
     path = os.path.join(app["dir"], "compose.yaml")
+    name = f"{app['project']}-{app['main_service']}-1"
+    before = container_id(name)
     try:
         with open(path, "w") as f:
             f.write(changed)
         up = compose(app["dir"], app["project"], "up", "-d", env=dict(ENV, **app.get("env", {})))
-        r.step("compose up after a label change recreates the service", up.returncode == 0, up.stderr)
-        check_http(r, app["project"], app["http"][:1], 90, "after the recreate")
+        if r.step("compose up after a label change", up.returncode == 0, up.stderr):
+            r.step("service container identity changed", before != container_id(name))
+            check_http(r, app["project"], app["http"], app["up_timeout"], "after the recreate")
     finally:
         with open(path, "w") as f:
             f.write(original)
@@ -219,7 +224,7 @@ def default_recreate(app, r):
 CORPUS = [
     dict(name="wordpress-mysql", dir=os.path.join(HERE, "wordpress-mysql"), project="corpus-wp",
          main_service="wordpress", services=["wordpress", "db"],
-         http=[("wordpress", 18180, 80, "/wp-login.php", "user_login")], up_timeout=240),
+         http=[("wordpress", 18180, 80, "/wp-login.php", "user_login")], up_timeout=420),
     dict(name="gitea-postgres", dir=os.path.join(HERE, "gitea-postgres"), project="corpus-gitea",
          main_service="gitea", services=["gitea", "db"],
          http=[("gitea", 18181, 3000, "/api/v1/version", "version")], up_timeout=180),
@@ -250,7 +255,7 @@ CORPUS = [
          http=[("minio", 18190, 9000, "/minio/health/live", "")], up_timeout=120),
     dict(name="ghost-mysql", dir=os.path.join(HERE, "ghost-mysql"), project="corpus-ghost",
          main_service="ghost", services=["ghost", "db"],
-         http=[("ghost", 18192, 2368, "/", "Ghost")], up_timeout=180),
+         http=[("ghost", 18192, 2368, "/", "Ghost")], up_timeout=420),
     dict(name="secrets-configs", dir=os.path.join(HERE, "secrets-configs"), project="corpus-secrets",
          main_service="app", services=["app"],
          http=[("app", 18193, 80, "/health", "ok")], up_timeout=60,
@@ -278,7 +283,7 @@ def check_http(r, project, app_http, timeout, label):
 WP_ADMIN = dict(user="admin", password="CorpusPass123!", email="admin@example.com")
 
 
-def provision_wordpress(r, project, http_entry, timeout):
+def provision_wordpress(r, project, http_entry, timeout, install=True):
     """A fresh wordpress image is never installed: wp-login.php redirects to the
     install wizard until someone completes it, exactly like a real user's first visit.
     Drive that wizard the way a browser would, so later checks see a working site
@@ -288,79 +293,96 @@ def provision_wordpress(r, project, http_entry, timeout):
 
     def install_and_login(pf):
         pf.ensure_up()
-        http_with_jar(local_port, "/wp-admin/install.php?step=1", jar, {"language": "en_US"})
-        _, _, body = http_with_jar(local_port, "/wp-admin/install.php?step=2", jar, {
-            "weblog_title": "Corpus Test", "user_name": WP_ADMIN["user"],
-            "admin_password": WP_ADMIN["password"], "admin_password2": WP_ADMIN["password"],
-            "pw_weak": "1", "admin_email": WP_ADMIN["email"],
-            "Submit": "Install WordPress", "language": "",
-        })
-        if "Success!" not in body:
-            return False
+        _, url, _ = http_with_jar(local_port, "/wp-login.php", jar)
+        if "/install.php" in url:
+            if not install:
+                return False
+            http_with_jar(local_port, "/wp-admin/install.php?step=1", jar, {"language": "en_US"})
+            http_with_jar(local_port, "/wp-admin/install.php?step=2", jar, {
+                "weblog_title": "Corpus Test", "user_name": WP_ADMIN["user"],
+                "admin_password": WP_ADMIN["password"], "admin_password2": WP_ADMIN["password"],
+                "pw_weak": "1", "admin_email": WP_ADMIN["email"],
+                "Submit": "Install WordPress", "language": "",
+            })
         # wp-login.php refuses to log in without the wordpress_test_cookie a plain GET
         # of the login page sets first -- a real browser always has it by the time it
         # submits the form.
         http_with_jar(local_port, "/wp-login.php", jar)
         _, url, _ = http_with_jar(local_port, "/wp-login.php", jar, {
             "log": WP_ADMIN["user"], "pwd": WP_ADMIN["password"], "wp-submit": "Log In",
-            "redirect_to": "/wp-admin/", "testcookie": "1",
+            "redirect_to": f"http://localhost:{local_port}/wp-admin/", "testcookie": "1",
         })
-        return "wp-admin" in url
+        return urllib.parse.urlparse(url).path.startswith("/wp-admin/") and "/install.php" not in url and "/upgrade.php" not in url
 
     with PortForward(project, service, local_port, remote_port) as pf:
         ok = eventually(timeout, lambda: install_and_login(pf))
-    r.step("WordPress install wizard completes and the admin can log in", ok)
+    r.step("WordPress admin login" if install else "WordPress original admin can still log in", ok)
 
 
-def project_objects(kind, project):
-    """Objects d2k made for this project, for this one kind. Only Deployments and PVCs
-    carry `com.docker.compose.project`; Pods carry `d2k.portainer.io/compose-project`
-    instead, and per-container Services carry neither -- and a container recreated via
-    docker's create-then-rename dance keeps the Deployment/Service names it was first
-    created under forever (docker rename only patches an annotation, see
-    internal/adapter/container.go RenameContainer), which for a compose "Recreate" is a
-    throwaway hash, not `<project>-<service>-N`. `d2k.portainer.io/managed-by=d2k` (the
-    label env/reset.sh itself cleans up by) is the one label every kind carries; match
-    either the project's usual naming or its compose labels, which a rename never touches."""
-    out = kubectl("-n", NS, "get", kind, "-l", "d2k.portainer.io/managed-by=d2k", "-o", "json")
-    try:
-        items = json.loads(out.stdout).get("items", [])
-    except ValueError:
-        return []
-    found = []
-    for it in items:
-        meta = it.get("metadata", {})
-        name = meta.get("name", "")
-        labels = meta.get("labels", {}) or {}
-        if (labels.get("com.docker.compose.project") == project
-                or name.startswith(f"{project}-") or name == f"compose-{project}"):
-            found.append(name)
-    return found
+def compose_services(result):
+    if result.returncode:
+        raise RuntimeError(result.stderr or "compose ps failed")
+    raw = result.stdout.strip()
+    rows = json.loads(raw) if raw.startswith("[") else [json.loads(line) for line in raw.splitlines() if line.strip()]
+    return sorted(row["Service"] for row in rows)
+
+
+def managed_objects():
+    out = kubectl("-n", NS, "get", "deploy,rs,pod,svc,pvc,secret,configmap",
+                  "-l", "d2k.portainer.io/managed-by=d2k", "-o", "json")
+    if out.returncode:
+        raise RuntimeError(out.stderr or "kubectl object inventory failed")
+    return {(item["kind"], item["metadata"]["name"], item["metadata"]["uid"])
+            for item in json.loads(out.stdout)["items"]}
+
+
+def container_id(name):
+    result = sh("docker", "inspect", "--format", "{{.Id}}", name)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError(result.stderr or f"missing container identity: {name}")
+    return result.stdout.strip()
+
+
+def exec_equals(name, expected, *args):
+    result = sh("docker", "exec", name, *args)
+    return result.returncode == 0 and result.stdout.strip() == expected
 
 
 def run_app(app):
     r = Result(app["name"])
     print(f"== {app['name']} ({app['project']})")
     dir_, project = app["dir"], app["project"]
+    baseline = None
     try:
-        run_app_body(app, r, dir_, project)
+        baseline = managed_objects()
+        run_app_body(app, r, dir_, project, baseline)
     except subprocess.TimeoutExpired as e:
         output = (e.stderr or b"") + (e.stdout or b"")
         r.step(f"timed out: {e.cmd}", False, f"{e}\n{output[-2000:].decode('utf-8', 'replace')}")
     except Exception as e:
         r.step(f"crashed: {type(e).__name__}", False, str(e))
     finally:
-        try:
-            cleanup = sh(*COMPOSE, "-p", project, "down", "-v", "-t", "5",
-                         cwd=dir_, env=dict(ENV, **app.get("env", {})), timeout=90)
-            if cleanup.returncode != 0:
-                r.step("cleanup down -v", False, cleanup.stderr.strip()[-400:])
-        except subprocess.TimeoutExpired as e:
-            r.step("cleanup down -v timed out", False, str(e))
+        if baseline is not None:
+            if r.failed:
+                try:
+                    print(compose(dir_, project, "logs", "--tail", "100", timeout=30,
+                                  env=dict(ENV, **app.get("env", {}))).stdout)
+                except subprocess.TimeoutExpired:
+                    print("  diagnostic log retrieval timed out")
+            try:
+                cleanup = compose(dir_, project, "down", "-v", "-t", "5", timeout=90,
+                                  env=dict(ENV, **app.get("env", {})))
+                if cleanup.returncode != 0:
+                    r.step("cleanup down -v", False, cleanup.stderr.strip()[-1000:])
+                else:
+                    r.step("all newly created managed objects removed",
+                           eventually(60, lambda: not managed_objects() - baseline))
+            except Exception as e:
+                r.step("cleanup verification", False, str(e))
     return r
 
 
-def run_app_body(app, r, dir_, project):
+def run_app_body(app, r, dir_, project, baseline):
     env = dict(ENV, **app.get("env", {}))
 
     up = sh(*COMPOSE, "-p", project, "up", "-d", cwd=dir_, env=env, timeout=app["up_timeout"] + 30)
@@ -372,13 +394,27 @@ def run_app_body(app, r, dir_, project):
 
     check_http(r, project, app["http"], app["up_timeout"], "HTTP")
 
+    marker = str(time.time_ns())
+    marker_name = f"{project}-{app['main_service']}-1"
+    marker_read = None
     if app["name"] == "minio":
-        r.step("mc init job created the bucket",
-               eventually(60, lambda: "init-done" in compose(dir_, project, "logs", "init").stdout))
+        def init_done():
+            logs = compose(dir_, project, "logs", "init", env=env)
+            return logs.returncode == 0 and "init-done" in logs.stdout
+        r.step("mc init job created the bucket", eventually(60, init_done))
+        result = sh("docker", "exec", marker_name, "sh", "-c",
+                    'mc alias set probe http://127.0.0.1:9000 minioadmin minioadmin >/dev/null && printf "%s" "$1" | mc pipe probe/corpus-bucket/d2k-probe',
+                    "sh", marker)
+        r.step("write S3 persistence marker", result.returncode == 0, result.stderr)
+        marker_read = ("sh", "-c", "mc alias set probe http://127.0.0.1:9000 minioadmin minioadmin >/dev/null && mc cat probe/corpus-bucket/d2k-probe")
 
     if app["name"] == "migrate-once":
         r.step("the app only started after the migration completed",
-               eventually(60, lambda: "done" in sh("docker", "exec", f"{project}-app-1", "cat", "/shared/migrated").stdout))
+               eventually(60, lambda: exec_equals(marker_name, "done", "cat", "/shared/migrated")))
+        result = sh("docker", "exec", marker_name, "sh", "-c",
+                    'printf "%s" "$1" >/shared/d2k-probe', "sh", marker)
+        r.step("write shared-volume persistence marker", result.returncode == 0, result.stderr)
+        marker_read = ("cat", "/shared/d2k-probe")
 
     if "secret_check" in app:
         service, local_port, remote_port, path, want = app["secret_check"]
@@ -391,39 +427,40 @@ def run_app_body(app, r, dir_, project):
     # -a: a one-shot init/migration service (restart: "no", already exited 0) is exactly
     # as real `docker compose ps` without it would drop it, not a d2k thing to check for.
     ps = compose(dir_, project, "ps", "-a", "--format", "json")
-    n_up = len([l for l in ps.stdout.splitlines() if l.strip()])
-    r.step("compose ps lists the project's containers", n_up == len(app["services"]), ps.stdout)
+    r.step("compose ps lists exactly the project's services", compose_services(ps) == sorted(app["services"]), ps.stdout)
 
     logs = compose(dir_, project, "logs", app["main_service"])
-    r.step("compose logs returns output", bool(logs.stdout.strip()) or bool(logs.stderr.strip()))
+    r.step("compose logs returns output", logs.returncode == 0 and bool(logs.stdout.strip() or logs.stderr.strip()), logs.stderr)
 
     exec_ctr = f"{project}-{app.get('exec_service', app['main_service'])}-1"
     ex = sh("docker", "exec", exec_ctr, "sh", "-c", "echo corpus-exec-ok")
     r.step("exec runs in the main service's container", ex.returncode == 0 and "corpus-exec-ok" in ex.stdout)
 
-    down = sh(*COMPOSE, "-p", project, "down", "-t", "5", cwd=dir_, env=env, timeout=90)
-    r.step("compose down", down.returncode == 0, down.stderr)
+    claims = {obj for obj in managed_objects() - baseline if obj[0] == "PersistentVolumeClaim"}
+    down = compose(dir_, project, "down", "-t", "5", timeout=90, env=env)
+    if not r.step("compose down", down.returncode == 0, down.stderr):
+        return
 
-    up2 = sh(*COMPOSE, "-p", project, "up", "-d", cwd=dir_, env=env, timeout=app["up_timeout"] + 30)
-    r.step("compose up again", up2.returncode == 0, up2.stderr)
-    check_http(r, project, app["http"], app["up_timeout"], "data survived down/up")
-    if app["name"] == "migrate-once":
-        r.step("marker file survived down/up",
-               eventually(30, lambda: "done" in sh("docker", "exec", f"{project}-app-1", "cat", "/shared/migrated").stdout))
+    r.step("compose down keeps original claims and removes workload controllers",
+           eventually(60, lambda: claims <= managed_objects() and
+                      not any(obj[0] in {"Deployment", "ReplicaSet", "Pod"}
+                              for obj in managed_objects() - baseline)))
+
+    up2 = compose(dir_, project, "up", "-d", timeout=app["up_timeout"] + 30, env=env)
+    if not r.step("compose up again", up2.returncode == 0, up2.stderr):
+        return
+    r.step("persistent claim identities survived down/up",
+           claims == {obj for obj in managed_objects() - baseline if obj[0] == "PersistentVolumeClaim"})
+    check_http(r, project, app["http"], app["up_timeout"], "HTTP after down/up")
+    if app["name"] == "wordpress-mysql":
+        provision_wordpress(r, project, app["http"][0], app["up_timeout"], install=False)
+    if marker_read is not None:
+        r.step("original persistence marker survived down/up",
+               eventually(60, lambda: exec_equals(marker_name, marker, *marker_read)))
 
     default_recreate(app, r)
-
-    downv = sh(*COMPOSE, "-p", project, "down", "-v", "-t", "5", cwd=dir_, env=env, timeout=90)
-    r.step("compose down -v", downv.returncode == 0, downv.stderr)
-
-    def nothing_left():
-        for kind in ("deploy", "pod", "svc", "pvc", "secret"):
-            if project_objects(kind, project):
-                return False
-        return True
-
-    r.step("every object d2k created is gone (deploy/pod/svc/pvc/secret)", eventually(60, nothing_left))
-    return r
+    r.step("persistent claim identities survived recreate",
+           claims == {obj for obj in managed_objects() - baseline if obj[0] == "PersistentVolumeClaim"})
 
 
 def main(argv):

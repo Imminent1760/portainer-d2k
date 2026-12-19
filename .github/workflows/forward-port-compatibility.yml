@@ -71,6 +71,9 @@ jobs:
       - name: Real application corpus (part one)
         if: matrix.suite == 'corpus-a'
         run: bash test/e2e/with-api-preflight.sh python3 -u test/e2e/corpus/run.py wordpress-mysql gitea-postgres nextcloud prometheus-grafana traefik-whoami paperless-ngx
+      - name: Prepare pinned historical MinIO fixture
+        if: matrix.suite == 'corpus-b'
+        run: bash test/e2e/corpus/minio/prepare.sh
       - name: Real application corpus (part two)
         if: matrix.suite == 'corpus-b'
         run: bash test/e2e/with-api-preflight.sh python3 -u test/e2e/corpus/run.py n8n-postgres uptime-kuma minio ghost-mysql secrets-configs migrate-once metabase-postgres
