@@ -48,7 +48,7 @@ published in `docs/compose-support.md`, and what compose must do with it (work,
 with a check of the resulting Deployment; warn; or fail). Change the table when
 d2k's behaviour changes, then regenerate the document.
 
-`setup.sh` applies `deploy/admission-policy.yaml` once and deploys two instances from `deploy/kubernetes.yaml`:
+`setup.sh` applies `deploy/admission-policy.yaml` once and deploys two instances from `deploy/kubernetes.yaml`. It explicitly renders NodePorts for the disposable default Kind cluster (whose default CNI does not enforce NetworkPolicy); this is not the shipped exposure default. Use the Cilium workflow to exercise the enforcing policy:
 
 | Mode       | Namespace   | Endpoint                |
 |------------|-------------|-------------------------|
@@ -98,7 +98,7 @@ containers, volumes, networks and compose projects come through unchanged.
 admission policy, and the other install, working. `portainer.sh` runs
 Portainer CE (`PORTAINER_IMAGE`, default `portainer/portainer-ce:lts`) next to
 d2k, adds d2k as a "Docker API" environment over mutual TLS at its in-cluster
-address, and makes the calls Portainer's UI makes: containers, volumes,
+address, and makes the calls Portainer's UI makes (with explicit namespace and client Pod approval labels): containers, volumes,
 networks and a compose stack. Calls d2k doesn't support (kill, pause, top,
 system df) must answer 501; Portainer hides them for d2k.
 

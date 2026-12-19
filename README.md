@@ -329,6 +329,19 @@ From a checkout, `go run ./cmd pki init ...` does the same.
 
 With your own CA, `d2k-pki/client` holds the client certificate (`ca.pem`, `cert.pem`, `key.pem`) for the Docker CLI and for Portainer's "Docker API" environment with TLS. Keep `d2k-pki/ca.key` private. `d2k pki init` refuses to overwrite any file it would write, so give it a new `--out` directory to start over. cert-manager can issue the `d2k-tls` Secret instead, as long as it holds `tls.crt`, `tls.key` and the client CA as `ca.crt`. At first bootstrap or pending-generation recovery, d2k waits up to three minutes for the exact committed server certificate, key and client CA to appear in the default projected Secret volume before opening its listeners. The supplied manifest has a startup probe budget for this operation. Custom TLS paths must already contain valid files; they do not trigger automatic certificate creation. Once serving, d2k reloads the projected Secret when it changes, without a restart. Invalid or incomplete updates reject new TLS handshakes until valid material is available; existing connections are not retroactively revoked.
 
+### API exposure and rollouts
+
+The shipped daemon Service is `ClusterIP`. The included `d2k-api` ingress NetworkPolicy allows TCP 2376 only from Pods with `d2k.portainer.io/api-client=true` in namespaces with the same label. On an enforcing CNI, approve only trusted client namespaces and Pod templates, for example:
+
+```sh
+kubectl label namespace portainer d2k.portainer.io/api-client=true
+kubectl -n portainer patch deployment portainer --type=merge -p '{"spec":{"template":{"metadata":{"labels":{"d2k.portainer.io/api-client":"true"}}}}}'
+```
+
+Use the in-cluster Service DNS name and a valid client certificate. For administrative access from outside the cluster, a Kubernetes-authorized `kubectl -n d2k port-forward svc/d2k 2376:2376` is an alternative; use a certificate covering the local connection name. To opt into external access, deliberately change the Service type to `LoadBalancer` or `NodePort` and add a separately scoped ingress policy/firewall rule for the actual trusted source addresses. Validate connectivity and denial with your CNI and load balancer: source NAT, node-local/host traffic, and additive NetworkPolicies can change enforcement. Do not enable plaintext or rely on labels instead of mTLS. This policy is not a boundary against principals that can create Pods in approved namespaces or administer the cluster. Upgrading an existing externally reachable installation to this manifest removes its external Service type unless the operator retains an explicit override.
+
+Run one active daemon per managed namespace. The shipped Deployment uses `Recreate` to avoid overlapping planned upgrades; expect a brief API outage and retry interrupted client operations after it is ready. Do not scale it up or force-delete a possibly still-running daemon. Recreate is not a distributed fence against node partitions, forced replacement, or native writers.
+
 `deploy/kubernetes.yaml` installs Docker host mode (`D2K_SWARM_MODE="false"`). For Swarm mode, set it to `"true"` before applying. An install made from an earlier manifest that ran Swarm mode must keep `"true"` when it re-applies this one: in host mode d2k doesn't serve the Swarm API, so its services, stacks, secrets and configs would no longer be listed (the Kubernetes objects stay). The single manifest covers both modes; the ClusterRole and ClusterRoleBinding for node and StorageClass access are always included, and both modes use them.
 
 ### Upgrading from d2k 1.2.x
@@ -358,7 +371,7 @@ The ClusterRole and ClusterRoleBinding named `d2k-node-reader` are the exception
 
 d2k runs as a non-root user (`65532`) with a read-only root filesystem, every capability dropped and the `RuntimeDefault` seccomp profile, so it fits the `restricted` Pod Security Standard. The manifest sets no `pod-security.kubernetes.io/*` labels on the namespace: the cluster default, or Portainer's Pod Security Standards policy, applies to d2k and to the containers it creates.
 
-Restarting d2k (`kubectl rollout restart`, a pod delete, a reschedule) takes about 5 seconds longer than it used to: a `preStop` hook delays SIGTERM so kube-proxy has time to stop routing to the terminating pod before d2k stops accepting connections. Without it, a client can hit the pod in that window and see its connection reset.
+Restarting d2k (`kubectl rollout restart`, a pod delete, a reschedule) may interrupt API calls. In addition to the single-writer rollout strategy, a `preStop` hook delays SIGTERM so kube-proxy has time to stop routing to the terminating pod before d2k stops accepting connections. Without it, a client can hit the pod in that window and see its connection reset.
 
 ### Connecting
 

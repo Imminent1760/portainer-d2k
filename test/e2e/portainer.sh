@@ -22,7 +22,9 @@ CERTS=$(client_cert "$NS")
 echo "== run $PORTAINER_IMAGE"
 namespaces+=("$PNS")
 k create namespace "$PNS" >/dev/null
-k -n "$PNS" create deployment portainer --image="$PORTAINER_IMAGE" --port=9443 >/dev/null
+k label namespace "$PNS" d2k.portainer.io/api-client=true >/dev/null
+k -n "$PNS" create deployment portainer --image="$PORTAINER_IMAGE" --port=9443 --dry-run=client -o json |\
+  jq '.spec.template.metadata.labels["d2k.portainer.io/api-client"] = "true"' | k apply -f - >/dev/null
 k -n "$PNS" expose deployment portainer --port=9443 >/dev/null
 k -n "$PNS" rollout status deploy/portainer --timeout=180s >/dev/null || { echo "Portainer did not start"; exit 1; }
 

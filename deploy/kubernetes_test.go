@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -101,5 +103,55 @@ func TestManifestInstallsDockerHostMode(t *testing.T) {
 		if e.Name == "D2K_SWARM_MODE" && e.Value != "false" {
 			t.Errorf("D2K_SWARM_MODE = %q, want \"false\": Swarm mode is opt-in", e.Value)
 		}
+	}
+}
+
+func TestPrivateSingleWriterInstall(t *testing.T) {
+	d := d2kDeployment(t)
+	if d.Spec.Replicas == nil || *d.Spec.Replicas != 1 || d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		t.Fatal("the shipped daemon must use a single replica and non-overlapping planned rollouts")
+	}
+	data, err := os.ReadFile("kubernetes.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	services, policies := 0, 0
+	for _, doc := range strings.Split(string(data), "\n---") {
+		var meta struct{ Kind string }
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatal(err)
+		}
+		switch meta.Kind {
+		case "Service":
+			var svc corev1.Service
+			if err := yaml.Unmarshal([]byte(doc), &svc); err != nil {
+				t.Fatal(err)
+			}
+			services++
+			if svc.Name != d.Name || svc.Namespace != d.Namespace || svc.Spec.Type != corev1.ServiceTypeClusterIP || len(svc.Spec.ExternalIPs) != 0 || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2376 || svc.Spec.Ports[0].NodePort != 0 || svc.Spec.Selector["app"] != "d2k" {
+				t.Fatal("the shipped API Service must be private and select the TLS daemon")
+			}
+		case "NetworkPolicy":
+			var policy networkingv1.NetworkPolicy
+			if err := yaml.Unmarshal([]byte(doc), &policy); err != nil {
+				t.Fatal(err)
+			}
+			policies++
+			p := policy.Spec
+			if policy.Namespace != d.Namespace || p.PodSelector.MatchLabels["app"] != "d2k" || !slices.Equal(p.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}) || len(p.Ingress) != 1 {
+				t.Fatal("expected ingress-only protection of daemon Pods")
+			}
+			rule := p.Ingress[0]
+			if len(rule.From) != 1 || len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 2376 || rule.Ports[0].Protocol == nil || *rule.Ports[0].Protocol != corev1.ProtocolTCP {
+				t.Fatal("expected one TLS API ingress rule")
+			}
+			peer := rule.From[0]
+			if peer.IPBlock != nil || peer.NamespaceSelector == nil || peer.PodSelector == nil || peer.NamespaceSelector.MatchLabels["d2k.portainer.io/api-client"] != "true" || peer.PodSelector.MatchLabels["d2k.portainer.io/api-client"] != "true" {
+				t.Fatal("namespace and Pod approval must be ANDed in the same peer")
+			}
+		}
+	}
+	if services != 1 || policies != 1 {
+		t.Fatalf("expected one API Service and one ingress policy, got %d and %d", services, policies)
 	}
 }

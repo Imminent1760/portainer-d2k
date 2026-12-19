@@ -41,7 +41,7 @@ render() {
       -e "s/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/" \
       -e "s/value: \"false\"   # set to \"true\"/value: \"$2\"   # set to \"true\"/" \
       -e "s/^      targetPort: 2376$/      targetPort: 2376\n      nodePort: $3/" \
-      -e "s/^  type: LoadBalancer$/  type: NodePort/" \
+      -e "s/^  type: ClusterIP$/  type: NodePort/" \
       "$ROOT/deploy/kubernetes.yaml"
 }
 

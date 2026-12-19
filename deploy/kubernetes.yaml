@@ -185,6 +185,9 @@ metadata:
     app: d2k
 spec:
   replicas: 1
+  # Managed mutations assume a single active daemon; do not overlap rollouts.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: d2k
@@ -300,12 +303,9 @@ spec:
               drop: ["ALL"]
 
 ---
-# OPTION A — LoadBalancer Service
-# Use this when your cluster has a cloud load balancer controller or a bare-metal
-# equivalent (e.g. MetalLB). The controller assigns an external IP automatically.
-# Connect Portainer to: tcp://<EXTERNAL-IP>:2376 with TLS, using the client
-# certificate from `d2k pki init`. The address must be one of its --san names.
-# Delete this section if you are using the NodePort option below.
+# Private by default. Clients inside the cluster connect to d2k.<namespace>.svc:2376.
+# External access requires a deliberately configured Service type AND ingress
+# policy. Keep mTLS; see README for client and namespace labels.
 apiVersion: v1
 kind: Service
 metadata:
@@ -320,30 +320,31 @@ spec:
     - name: docker-api
       port: 2376
       targetPort: 2376
-  type: LoadBalancer
+  type: ClusterIP
 
 ---
-# OPTION B — NodePort Service
-# Use this when your cluster does not have a load balancer controller (e.g. bare
-# metal, on-prem, or single-node clusters). The Docker API is reachable on every
-# node at the assigned NodePort (30000-32767 range, assigned by Kubernetes).
-# Connect Portainer to: tcp://<ANY-NODE-IP>:<NODE-PORT> with TLS (see Option A).
-# You can pin the NodePort to a specific value by uncommenting nodePort below.
-# Delete this section if you are using the LoadBalancer option above.
-#
-# apiVersion: v1
-# kind: Service
-# metadata:
-#   name: d2k
-#   namespace: d2k   # change to your target namespace
-#   labels:
-#     app: d2k
-# spec:
-#   selector:
-#     app: d2k
-#   ports:
-#     - name: docker-api
-#       port: 2376
-#       targetPort: 2376
-#       # nodePort: 32376   # uncomment to pin to a specific port
-#   type: NodePort
+# Require both operator-approved client namespace and client Pod labels.
+# NetworkPolicy is defense in depth, not authentication. Requires an enforcing
+# CNI; node-local traffic and additional allow policies may bypass this rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2k-api
+  namespace: d2k   # change to your target namespace
+spec:
+  podSelector:
+    matchLabels:
+      app: d2k
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              d2k.portainer.io/api-client: "true"
+          podSelector:
+            matchLabels:
+              d2k.portainer.io/api-client: "true"
+      ports:
+        - protocol: TCP
+          port: 2376

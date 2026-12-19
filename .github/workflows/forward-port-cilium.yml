@@ -53,6 +53,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export KUBECONFIG="$HOME/.kube/config"
           go test -tags livek8s ./internal/adapter -run '^TestLiveCiliumNetworkIsolation$' -v -count=1 -timeout 15m
+      - name: Shipped daemon API ingress and mutual TLS
+        env:
+          CLUSTER: d2k-cilium
+          D2K_DISPOSABLE_KIND: "1"
+        run: bash test/e2e/api-ingress.sh
       - name: Diagnostics
         if: failure()
         run: |
