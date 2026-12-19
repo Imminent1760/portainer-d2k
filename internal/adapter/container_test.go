@@ -1084,9 +1084,25 @@ func TestRemoveKillsThePodAtOnce(t *testing.T) {
 			if err := a.StartContainer(ctx, "db"); err != nil {
 				t.Fatal(err)
 			}
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-abc-xyz", Namespace: testNamespace,
-				Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue}}}
+			d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "db", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "db-abc", UID: "db-rs", Namespace: testNamespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}}
+			if _, err := client.AppsV1().ReplicaSets(testNamespace).Create(ctx, rs, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-abc-xyz", Namespace: testNamespace, UID: "owned-pod",
+				Labels: map[string]string{"app": "db", types.LabelManagedBy: types.LabelManagedByValue},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}}
 			if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			foreign := pod.DeepCopy()
+			foreign.Name, foreign.UID = "db-foreign", "foreign-pod"
+			foreign.OwnerReferences[0].UID = "foreign-rs"
+			if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, foreign, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
@@ -1108,6 +1124,9 @@ func TestRemoveKillsThePodAtOnce(t *testing.T) {
 				if obj, err := client.Tracker().Get(podsGVR, testNamespace, del.GetName()); err == nil && obj.(*corev1.Pod).DeletionTimestamp == nil {
 					t.Errorf("pod %s deleted before the garbage collector: its ReplicaSet would start another", del.GetName())
 				}
+				if p := del.GetDeleteOptions().Preconditions; del.GetName() != pod.Name || p == nil || p.UID == nil || *p.UID != pod.UID {
+					t.Errorf("unsafe pod delete: %s, preconditions %v", del.GetName(), p)
+				}
 				graces = append(graces, del.GetDeleteOptions().GracePeriodSeconds)
 				return false, nil, nil
 			})
@@ -1115,8 +1134,8 @@ func TestRemoveKillsThePodAtOnce(t *testing.T) {
 			if err := a.RemoveContainer(ctx, "db"); err != nil {
 				t.Fatal(err)
 			}
-			if pods, _ := client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db")); len(pods.Items) != 0 {
-				t.Errorf("docker rm returned with %d pods of the container left", len(pods.Items))
+			if pods, _ := client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db")); len(pods.Items) != 1 || pods.Items[0].UID != foreign.UID {
+				t.Errorf("docker rm should preserve only the foreign pod: %v", pods.Items)
 			}
 			if len(graces) == 0 {
 				t.Fatal("docker rm deleted no pod: it stops with its 30 s grace period")
@@ -1545,5 +1564,33 @@ func TestStartAndStopReportNotModified(t *testing.T) {
 	}
 	if err := a.StartContainer(ctx, "web"); !errdefs.IsNotModified(err) {
 		t.Errorf("start of the running container = %v, want not modified", err)
+	}
+}
+
+func TestKillRunOncePodsPreservesForeignOwner(t *testing.T) {
+	a, client := newTestAdapter(t)
+	ctx := context.Background()
+	mustCreate(t, a, RunOptions{Name: "db", Image: "postgres", RestartPolicy: "no"})
+	if err := a.StartContainer(ctx, "db"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "db", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pods, err := client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db"))
+	if err != nil || len(pods.Items) != 1 {
+		t.Fatalf("expected one owned pod: %v, %v", pods, err)
+	}
+	p := pods.Items[0].DeepCopy()
+	p.Name, p.UID, p.ResourceVersion = "db-foreign", "foreign-pod", ""
+	p.OwnerReferences[0].UID = "foreign-deployment"
+	if _, err := client.CoreV1().Pods(testNamespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.killRunOncePods(ctx, d)
+	pods, err = client.CoreV1().Pods(testNamespace).List(ctx, podsOf("db"))
+	if err != nil || len(pods.Items) != 1 || pods.Items[0].UID != p.UID {
+		t.Fatalf("expected only the foreign pod to remain: %v, %v", pods, err)
 	}
 }
