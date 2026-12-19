@@ -37,8 +37,27 @@ echo "PASS actual daemon refuses to serve without namespace admission binding"
 k apply -f "$ROOT/deploy/admission-policy.yaml" >/dev/null
 k -n "$ns" rollout restart deployment/d2k >/dev/null
 k -n "$ns" rollout status deployment/d2k --timeout=240s
+# Rollout status can succeed while the rejected old Pod is still visible
+# as terminating. Select exactly one current, ready, non-terminating Pod.
+pod=
+for _ in $(seq 30); do
+  if pod=$(k -n "$ns" get pods -l app=d2k -o json | jq -er '
+    [.items[] | select(.metadata.deletionTimestamp == null and
+      any(.status.conditions[]?; .type == "Ready" and .status == "True")) |
+      .metadata.name] | if length == 1 then .[0] else empty end'); then
+    break
+  fi
+  sleep 2
+done
+if [[ -z "$pod" ]]; then
+  echo "FAIL unable to identify one ready daemon after installing policy binding" >&2
+  exit 1
+fi
+k get namespace "$ns" -o json | jq -e '
+  (.metadata.labels["d2k.portainer.io/admission-preflight"] == null) and
+  (.metadata.annotations["d2k.portainer.io/admission-preflight"] == null) and
+  ([.metadata.annotations // {} | keys[] | select(startswith("d2k.portainer.io/network-"))] | length == 0)' >/dev/null
 old=$(client_cert "$ns")
-pod=$(k -n "$ns" get pod -l app=d2k -o jsonpath='{.items[0].metadata.name}')
 identity() {
   k -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}:{.status.containerStatuses[0].containerID}:{.status.containerStatuses[0].restartCount}'
 }
