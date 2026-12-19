@@ -33,13 +33,16 @@ const migratedConfigHash = "d2k-migrated"
 // doesn't stop the others: the returned error joins every failure, and the
 // next start retries them.
 func (a *KubernetesDockerAdapter) MigrateLegacyObjects(ctx context.Context, swarmMode bool) error {
-	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: types.LabelManagedBy + "=" + types.LabelManagedByValue})
 	if err != nil {
 		return fmt.Errorf("unable to list deployments: %w", err)
 	}
 	swarmObjects := 0
 	var failures []error
 	for _, d := range deployments.Items {
+		if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+			continue
+		}
 		if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
 			swarmObjects++
 			continue
@@ -123,13 +126,13 @@ func recordedNameAndLabels(name string, labels map[string]string) (map[string]*s
 // pod templates. Like MigrateLegacyObjects, it runs on every start and
 // returns every failure joined.
 func (a *KubernetesDockerAdapter) MigrateSecurityTranslation(ctx context.Context) error {
-	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: types.LabelManagedBy + "=" + types.LabelManagedByValue})
 	if err != nil {
 		return fmt.Errorf("unable to list deployments: %w", err)
 	}
 	var failures []error
 	for _, d := range deployments.Items {
-		if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue || d.Spec.Replicas == nil || *d.Spec.Replicas != 0 {
+		if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue || d.Spec.Replicas == nil || *d.Spec.Replicas != 0 {
 			continue
 		}
 		if err := a.upgradeContainerSecurity(ctx, &d); err != nil {
@@ -144,10 +147,15 @@ func (a *KubernetesDockerAdapter) MigrateSecurityTranslation(ctx context.Context
 // a restart, the Deployment controller writes the status of the Deployment
 // the stop just scaled down.
 func (a *KubernetesDockerAdapter) upgradeContainerSecurity(ctx context.Context, d *appsv1.Deployment) error {
+	var err error
+	ctx, err = a.pinStandaloneMutation(ctx, d, dockerName(*d))
+	if err != nil {
+		return err
+	}
 	deployments := a.client.AppsV1().Deployments(a.namespace)
 	originalUID := d.UID
 	changed, stale := false, false
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if stale {
 			latest, err := deployments.Get(ctx, d.Name, metav1GetOptions())
 			if err != nil {
@@ -159,7 +167,14 @@ func (a *KubernetesDockerAdapter) upgradeContainerSecurity(ctx context.Context, 
 			*d = *latest
 		}
 		stale = true
-		if changed = upgradeSecurityTranslation(&d.Spec.Template.Spec); !changed {
+		if _, err := a.pinStandaloneMutation(ctx, d, dockerName(*d)); err != nil {
+			return err
+		}
+		target := workloadContainer(d.Name, d.Spec.Template.Spec.Containers)
+		if target == nil {
+			return fmt.Errorf("workload %q has no unambiguous managed container", d.Name)
+		}
+		if changed = upgradeSecurityTranslation(&d.Spec.Template.Spec, target); !changed {
 			return nil
 		}
 		if err := a.checkIsolationLease(ctx); err != nil {
@@ -189,20 +204,28 @@ func (a *KubernetesDockerAdapter) upgradeContainerSecurity(ctx context.Context, 
 // among them, which baseline refuses), set no seccomp profile, and didn't
 // set runAsNonRoot for a numeric non-root user; restricted requires both.
 // None of this changes what the container may do in Docker terms.
-func upgradeSecurityTranslation(spec *corev1.PodSpec) bool {
+func upgradeSecurityTranslation(spec *corev1.PodSpec, target *corev1.Container) bool {
 	changed := false
-	if spec.SecurityContext == nil {
-		spec.SecurityContext = &corev1.PodSecurityContext{}
-	}
-	if spec.SecurityContext.SeccompProfile == nil {
-		spec.SecurityContext.SeccompProfile = runtimeDefaultSeccomp()
-		changed = true
-	}
-	for _, c := range spec.Containers {
-		sc := c.SecurityContext
-		if sc == nil {
-			continue
+	if spec.SecurityContext == nil || spec.SecurityContext.SeccompProfile == nil {
+		if len(spec.Containers) == 1 && len(spec.InitContainers) == 0 && len(spec.EphemeralContainers) == 0 {
+			if spec.SecurityContext == nil {
+				spec.SecurityContext = &corev1.PodSecurityContext{}
+			}
+			spec.SecurityContext.SeccompProfile = runtimeDefaultSeccomp()
+			changed = true
+		} else {
+			// An inherited Pod default would also change injected containers.
+			if target.SecurityContext == nil {
+				target.SecurityContext = &corev1.SecurityContext{}
+			}
+			if target.SecurityContext.SeccompProfile == nil {
+				target.SecurityContext.SeccompProfile = runtimeDefaultSeccomp()
+				changed = true
+			}
 		}
+	}
+	sc := target.SecurityContext
+	if sc != nil {
 		if caps := sc.Capabilities; caps != nil {
 			if adds := podCapabilityAdds(caps.Add, caps.Drop); len(adds) != len(caps.Add) {
 				caps.Add = adds

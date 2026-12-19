@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
@@ -129,5 +130,50 @@ func TestMigrateLegacyObjectsContinuesPastAFailure(t *testing.T) {
 	}
 	if second.Annotations[types.AnnotationDockerName] != "second" {
 		t.Errorf("second's annotations = %v, want it migrated", second.Annotations)
+	}
+}
+
+func TestStartupMigrationPreservesNativeDeploymentAndSidecar(t *testing.T) {
+	native := legacyDeployment("native", 0, nil)
+	delete(native.Labels, types.LabelManagedBy)
+	delete(native.Spec.Template.Labels, types.LabelManagedBy)
+	managed := legacyDeployment("managed", 0, nil)
+	sidecar := corev1.Container{
+		Name: "injected", Image: "busybox",
+		SecurityContext: &corev1.SecurityContext{
+			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_RAW"}},
+		},
+	}
+	managed.Spec.Template.Spec.Containers = append([]corev1.Container{sidecar}, managed.Spec.Template.Spec.Containers...)
+	a, client := newTestAdapter(t, native, managed)
+	ctx := context.Background()
+	before, err := client.AppsV1().Deployments(testNamespace).Get(ctx, native.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.MigrateLegacyObjects(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.MigrateSecurityTranslation(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := client.AppsV1().Deployments(testNamespace).Get(ctx, native.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("startup migration changed a foreign Deployment")
+	}
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, managed.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := d.Spec.Template.Spec
+	if !reflect.DeepEqual(spec.Containers[0], sidecar) || (spec.SecurityContext != nil && spec.SecurityContext.SeccompProfile != nil) {
+		t.Fatal("security migration changed injected container security settings")
+	}
+	target := workloadContainer(d.Name, spec.Containers)
+	if target == nil || target.SecurityContext == nil || target.SecurityContext.SeccompProfile == nil || target.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatal("managed target did not receive its security default")
 	}
 }
