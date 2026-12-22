@@ -49,6 +49,7 @@ jobs:
           push: false
           load: false
           platforms: linux/amd64,linux/arm64
+          context: .
           build-args: |
             VERSION=${{ github.sha }}
             REVISION=${{ github.sha }}
@@ -62,12 +63,14 @@ jobs:
           name: pr-image
           path: /tmp/image.tar
           retention-days: 1
+          if-no-files-found: error
 
       - name: "[execution] build multi-arch image without publishing"
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           push: false
+          context: .
           platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ github.sha }}

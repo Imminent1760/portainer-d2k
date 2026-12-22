@@ -234,21 +234,15 @@ If your StorageClass has `reclaimPolicy: Delete`, the underlying NFS subdirector
 
 ---
 
-## Hardened fork image release
+## Fork CI and image release
 
-The Talos deployment kit consumes the exact GHCR build, not a mutable `latest` tag.
+The Talos deployment kit should consume an explicitly reviewed image digest, not a mutable `latest` tag. The former `ghcr.io/proponent-8247/portainer-d2k:1.2.3-kit.netiso.5` reference is historical; this fork has moved and no replacement registry destination is approved here.
 
-The reviewed build line is:
+Changes to `release/ghcr-image-tag.txt` do not publish images. The GHCR workflow is a manual, read-only build preflight on protected `develop`. It builds amd64+arm64 with version and revision metadata but never logs into or pushes to a registry. Candidate tags must match `<upstream-version>-kit.netiso.<revision>`.
 
-```text
-ghcr.io/proponent-8247/portainer-d2k:1.2.3-kit.netiso.5
-```
+External PR images are untrusted artifacts, not release candidates. The artifact validator checks identity, bounded archive structure and digests without running or publishing the image. All public-repository jobs use disposable GitHub-hosted runners when authorized; do not register a persistent private runner against this public fork. Runner labels and workflow conditions alone are not access control.
 
-Release images inject the hardened image tag into the D2K binary, so Docker `/version` and `/info` report the exact build identity rather than a legacy placeholder. OCI metadata separately records both the release version and source commit revision.
-
-Changing `release/ghcr-image-tag.txt` on `develop` triggers the privileged GHCR release workflow. The workflow reruns formatting/module checks, vet, unit tests, race tests, full build, and isolation manifest/harness validation before building and publishing amd64+arm64 images with SBOM/provenance metadata.
-
-Manual workflow dispatch remains available for an explicitly supplied hardened release tag. A release tag must match `<upstream-version>-kit.netiso.<revision>`.
+Upstream-only release/promotion definitions are kept separate and remain disabled for this fork. Before enabling any publication, verify the approved destination, protected source/tag refs, environment-specific credentials and approvals, immutable release/tag policy, exact-source acceptance gates and digest continuity. The five integration acceptance workflows must exist and pass; the older fork branch by itself does not qualify a release.
 
 ## Deployment
 

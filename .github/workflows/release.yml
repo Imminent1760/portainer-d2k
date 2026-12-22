@@ -22,6 +22,7 @@ jobs:
   validate:
     if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read
@@ -95,6 +96,7 @@ jobs:
     needs: validate
     if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: portainer
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -134,6 +136,7 @@ jobs:
     needs: [validate, publish-images]
     if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: portainer-release-metadata
     permissions:
       contents: write
