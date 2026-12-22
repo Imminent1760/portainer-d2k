@@ -29,6 +29,17 @@ class WorkflowContractTest(unittest.TestCase):
                           "download-artifact@", "imagetools create", "secrets."):
             self.assertNotIn(forbidden, content)
 
+    def test_candidate_workflows_use_disposable_runners_and_no_persisted_credentials(self):
+        for path in WORKFLOWS.glob("*.yml"):
+            with self.subTest(workflow=path.name):
+                content = path.read_text()
+                self.assertNotIn("pull_request_target:", content)
+                self.assertNotIn("id-token: write", content)
+                self.assertEqual(set(re.findall(r"(?m)^\s*runs-on: (.+)$", content)), {"ubuntu-latest"})
+                self.assertEqual(content.count("uses: actions/checkout@"),
+                                 content.count("persist-credentials: false"))
+                self.assertEqual(content.count("uses: actions/setup-go@"), content.count("cache: false"))
+
     def test_every_release_gate_runs_for_develop_and_integration(self):
         release = (WORKFLOWS / "release.yml").read_text()
         gates = re.search(r"for workflow in ([^;]+); do", release).group(1).split()
