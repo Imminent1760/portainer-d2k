@@ -20,7 +20,7 @@ env:
 
 jobs:
   validate:
-    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ${#TAG} -gt 128 || ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "::error::Invalid version"
             exit 1
           fi
@@ -93,7 +93,7 @@ jobs:
 
   publish-images:
     needs: validate
-    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: portainer
     outputs:
@@ -103,7 +103,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Recheck protected source before registry access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq '.sha')" = "$GITHUB_SHA"
       - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
       - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
@@ -117,15 +123,18 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          build-args: VERSION=${{ needs.validate.outputs.version }}
+          build-args: |
+            VERSION=${{ needs.validate.outputs.version }}
+            REVISION=${{ github.sha }}
           tags: ${{ env.IMAGE }}:${{ needs.validate.outputs.version }}
           sbom: true
           provenance: mode=max
 
   create-release:
     needs: [validate, publish-images]
-    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    environment: portainer-release-metadata
     permissions:
       contents: write
     steps:
@@ -138,6 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq '.sha')" = "$GITHUB_SHA"
           for candidate in "$VERSION" "v$VERSION"; do
             refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$candidate")
             jq -e --arg ref "refs/tags/$candidate" 'all(.[]; .ref != $ref)' <<<"$refs" >/dev/null
@@ -148,4 +158,6 @@ jobs:
             > "$RUNNER_TEMP/d2k-release.json"
           gh release create "$TAG" "$RUNNER_TEMP/d2k-release.json" \
             --repo "$GITHUB_REPOSITORY" --title "$TAG" --target "$GITHUB_SHA" \
-            --prerelease --generate-notes
+            --draft --prerelease --generate-notes
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.immutable' | grep -qx true

@@ -27,4 +27,15 @@ assert "matchArtifact" in publisher and "--max-filesize" in publisher
 assert "sha256sum -c" in publisher and "validate-oci-layout.py --zip" in publisher
 assert "download-artifact@" not in publisher and "environment:" not in publisher
 assert "ref: ${{ github.workflow_sha }}" in publisher
+assert "ulimit -v 524288" in publisher and "timeout 240s python3" in publisher
+release = (workflows / "release.yml").read_text()
+promote = (workflows / "promote-release.yml").read_text()
+assert release.count("github.ref_protected") == 3
+assert "--draft --prerelease" in release and ".immutable" in release
+assert promote.count("github.ref_protected") == 2
+assert "needs: validate" in promote and ".immutable == true" in promote
+validation = promote.split("\n  update-latest:", 1)[0]
+assert "environment:" not in validation and "docker/login-action" not in validation
+assert "sha256sum -c" in validation and "--max-filesize" in validation
+assert "imagetools inspect --format" in promote
 print("Fork CI policy checks passed")

@@ -19,6 +19,19 @@ TAG = re.compile(r"pr-[1-9][0-9]*\Z")
 DIRECTORIES = {".", "blobs", "blobs/sha256"}
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def invalid_constant(value):
+    raise ValueError("nonstandard JSON constant: " + value)
+
+
 def validate(archive, destination, tag):
     if not TAG.fullmatch(tag):
         raise ValueError("invalid PR tag")
@@ -26,6 +39,7 @@ def validate(archive, destination, tag):
         raise ValueError("invalid or oversized archive")
     destination.mkdir()
     sizes = {}
+    directories = set()
     total = 0
     with tarfile.open(archive, "r:") as source:
         for count, member in enumerate(source, 1):
@@ -33,9 +47,13 @@ def validate(archive, destination, tag):
                 raise ValueError("too many archive members")
             name = member.name.removeprefix("./").rstrip("/") or "."
             if member.isdir() and name in DIRECTORIES:
+                if name in directories or member.size != 0:
+                    raise ValueError("duplicate or invalid archive directory")
+                directories.add(name)
                 continue
             blob = BLOB.fullmatch(name)
-            if not (blob or name in {"index.json", "oci-layout"}) or not member.isfile() or member.issparse():
+            if (not (blob or name in {"index.json", "oci-layout"})
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.issparse()):
                 raise ValueError("unexpected archive member")
             if name in sizes or member.size < 0:
                 raise ValueError("duplicate or invalid archive member")
@@ -58,7 +76,7 @@ def validate(archive, destination, tag):
         if name not in sizes or sizes[name] > MAX_JSON:
             raise ValueError("missing or oversized OCI document")
         with (destination / name).open("rb") as data:
-            value = json.load(data)
+            value = json.load(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
         if not isinstance(value, dict):
             raise ValueError("invalid OCI document")
         return value
@@ -68,7 +86,8 @@ def validate(archive, destination, tag):
             raise ValueError("invalid OCI descriptor")
         digest = descriptor.get("digest", "")
         if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-                or descriptor.get("urls") or type(descriptor.get("size")) is not int):
+                or descriptor.get("urls") or "data" in descriptor
+                or type(descriptor.get("size")) is not int or descriptor["size"] < 0):
             raise ValueError("invalid or remote OCI descriptor")
         name = "blobs/" + digest.replace(":", "/", 1)
         if name not in sizes or sizes[name] != descriptor.get("size"):
@@ -86,13 +105,16 @@ def validate(archive, destination, tag):
         value = document(name)
         if value.get("schemaVersion") != 2:
             raise ValueError("unsupported manifest schema")
+        if "subject" in value:
+            blob_path(value["subject"])
         if "manifests" in value:
-            if not isinstance(value["manifests"], list):
+            if ("config" in value or "layers" in value or
+                    not isinstance(value["manifests"], list) or not value["manifests"]):
                 raise ValueError("invalid nested manifest list")
             for child in value["manifests"]:
                 manifest(child, depth + 1)
         else:
-            blob_path(value.get("config"))
+            document(blob_path(value.get("config")))
             if not isinstance(value.get("layers"), list):
                 raise ValueError("invalid layer list")
             for layer in value["layers"]:

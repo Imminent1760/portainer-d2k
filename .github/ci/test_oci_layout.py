@@ -137,6 +137,69 @@ class TestOCIValidation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify_zip()
 
+    def test_ambiguous_json(self):
+        for payload in (
+            b'{"schemaVersion":2,"schemaVersion":2,"manifests":[]}',
+            b'{"schemaVersion":NaN,"manifests":[]}',
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                files = layout()
+                files["index.json"] = payload
+                self.verify(files)
+
+    def test_contiguous_and_sparse_files(self):
+        for kind in (tarfile.CONTTYPE, tarfile.GNUTYPE_SPARSE):
+            with self.subTest(kind=kind):
+                member = tarfile.TarInfo("blobs/sha256/" + "0" * 64)
+                member.type = kind
+                with self.assertRaises((ValueError, tarfile.TarError)):
+                    self.verify(layout(), member)
+
+    def test_nested_descriptor_validation(self):
+        for document in (
+            {"schemaVersion": 2, "manifests": []},
+            {"schemaVersion": 2, "manifests": [], "layers": []},
+            {"schemaVersion": 2, "manifests": "not a list"},
+            {"schemaVersion": 2, "manifests": [{}]},
+            {"schemaVersion": 2, "config": {}, "layers": []},
+        ):
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                files = layout()
+                data = json.dumps(document).encode()
+                digest = hashlib.sha256(data).hexdigest()
+                files["blobs/sha256/" + digest] = data
+                files["index.json"] = json.dumps({
+                    "schemaVersion": 2,
+                    "manifests": [{"digest": "sha256:" + digest, "size": len(data),
+                                   "annotations": {"org.opencontainers.image.ref.name": "pr-7"}}],
+                }).encode()
+                self.verify(files)
+
+    def test_embedded_descriptor_data(self):
+        files = layout()
+        index = json.loads(files["index.json"])
+        index["manifests"][0]["data"] = "eA=="
+        files["index.json"] = json.dumps(index).encode()
+        with self.assertRaises(ValueError):
+            self.verify(files)
+
+    def test_invalid_configuration_document(self):
+        files = layout()
+        config = b"not JSON"
+        config_digest = hashlib.sha256(config).hexdigest()
+        files["blobs/sha256/" + config_digest] = config
+        manifest = json.dumps({"schemaVersion": 2, "config": {
+            "digest": "sha256:" + config_digest, "size": len(config)}, "layers": []}).encode()
+        digest = hashlib.sha256(manifest).hexdigest()
+        files["blobs/sha256/" + digest] = manifest
+        files["index.json"] = json.dumps({
+            "schemaVersion": 2,
+            "manifests": [{"digest": "sha256:" + digest, "size": len(manifest),
+                           "annotations": {"org.opencontainers.image.ref.name": "pr-7"}}],
+        }).encode()
+        with self.assertRaises(ValueError):
+            self.verify(files)
+
     def test_missing_blob(self):
         files = layout()
         del files[next(name for name in files if name.startswith("blobs/"))]
