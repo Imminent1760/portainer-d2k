@@ -1,13 +1,17 @@
-"""Validate a bounded, untrusted OCI archive before a privileged push."""
+"""Validate bounded, untrusted OCI bytes without publication or execution."""
 import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tarfile
+import tempfile
+import zipfile
 
 MAX_ARCHIVE = 1 << 30
+MAX_ZIP = MAX_ARCHIVE + (1 << 20)
 MAX_MEMBERS = 4096
 MAX_JSON = 16 << 20
 BLOB = re.compile(r"blobs/sha256/([0-9a-f]{64})\Z")
@@ -60,8 +64,11 @@ def validate(archive, destination, tag):
         return value
 
     def blob_path(descriptor):
+        if not isinstance(descriptor, dict):
+            raise ValueError("invalid OCI descriptor")
         digest = descriptor.get("digest", "")
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or descriptor.get("urls"):
+        if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or descriptor.get("urls") or type(descriptor.get("size")) is not int):
             raise ValueError("invalid or remote OCI descriptor")
         name = "blobs/" + digest.replace(":", "/", 1)
         if name not in sizes or sizes[name] != descriptor.get("size"):
@@ -80,10 +87,14 @@ def validate(archive, destination, tag):
         if value.get("schemaVersion") != 2:
             raise ValueError("unsupported manifest schema")
         if "manifests" in value:
+            if not isinstance(value["manifests"], list):
+                raise ValueError("invalid nested manifest list")
             for child in value["manifests"]:
                 manifest(child, depth + 1)
         else:
-            blob_path(value["config"])
+            blob_path(value.get("config"))
+            if not isinstance(value.get("layers"), list):
+                raise ValueError("invalid layer list")
             for layer in value["layers"]:
                 blob_path(layer)
         checked.add(name)
@@ -93,13 +104,49 @@ def validate(archive, destination, tag):
     index = document("index.json")
     if index.get("schemaVersion") != 2:
         raise ValueError("unsupported OCI index schema")
-    refs = index["manifests"]
-    if len(refs) != 1 or refs[0].get("annotations", {}).get("org.opencontainers.image.ref.name") != tag:
+    refs = index.get("manifests")
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
+        raise ValueError("invalid OCI index reference")
+    annotations = refs[0].get("annotations")
+    if not isinstance(annotations, dict) or annotations.get("org.opencontainers.image.ref.name") != tag:
         raise ValueError("OCI reference does not match trusted PR number")
     manifest(refs[0])
 
 
+def validate_zip(archive, destination, tag):
+    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_ZIP:
+        raise ValueError("invalid or oversized artifact ZIP")
+    with zipfile.ZipFile(archive) as outer:
+        entries = outer.infolist()
+        if len(entries) != 1:
+            raise ValueError("artifact ZIP must contain exactly one member")
+        member = entries[0]
+        mode = stat.S_IFMT(member.external_attr >> 16)
+        if (member.filename != "image.tar" or member.is_dir() or
+                mode not in (0, stat.S_IFREG) or member.flag_bits & 1 or
+                member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or
+                not 0 < member.file_size <= MAX_ARCHIVE):
+            raise ValueError("unexpected artifact ZIP member")
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            inner = Path(directory) / "image.tar"
+            with outer.open(member) as source, inner.open("xb") as output:
+                remaining = member.file_size
+                while remaining:
+                    chunk = source.read(min(1 << 20, remaining))
+                    if not chunk:
+                        raise ValueError("truncated ZIP member")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                if source.read(1):
+                    raise ValueError("oversized ZIP member")
+            validate(inner, destination, tag)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: validate-oci-layout.py ARCHIVE DESTINATION PR_TAG")
-    validate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    args = sys.argv[1:]
+    zipped = bool(args and args[0] == "--zip")
+    if zipped:
+        args = args[1:]
+    if len(args) != 3:
+        raise SystemExit("usage: validate-oci-layout.py [--zip] ARCHIVE DESTINATION PR_TAG")
+    (validate_zip if zipped else validate)(Path(args[0]), Path(args[1]), args[2])

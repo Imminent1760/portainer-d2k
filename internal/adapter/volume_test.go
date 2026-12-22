@@ -385,16 +385,16 @@ func TestRemoveVolumeWaitsForOriginalPVC(t *testing.T) {
 	if err := a.RemoveVolume(ctx, "data"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.InspectVolume(ctx, "data"); !errdefs.IsNotFound(err) {
+		t.Fatalf("removal returned before the original PVC disappeared: %v", err)
+	}
 	select {
 	case err := <-removed:
 		if err != nil {
 			t.Fatal(err)
 		}
-	default:
-		t.Fatal("removal returned before the original PVC disappeared")
-	}
-	if _, err := a.InspectVolume(ctx, "data"); !errdefs.IsNotFound(err) {
-		t.Fatalf("volume remains visible after successful removal: %v", err)
+	case <-ctx.Done():
+		t.Fatal("original PVC removal did not complete")
 	}
 }
 
