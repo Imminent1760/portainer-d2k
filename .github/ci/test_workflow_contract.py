@@ -40,6 +40,29 @@ class WorkflowContractTest(unittest.TestCase):
                                  content.count("persist-credentials: false"))
                 self.assertEqual(content.count("uses: actions/setup-go@"), content.count("cache: false"))
 
+    def test_protected_publication_and_bounded_artifact_parsing(self):
+        ci = (WORKFLOWS / "ci.yml").read_text()
+        release = (WORKFLOWS / "release.yml").read_text()
+        promote = (WORKFLOWS / "promote-release.yml").read_text()
+        artifact = (WORKFLOWS / "ci-publish.yml").read_text()
+        self.assertIn("if-no-files-found: error", ci)
+        self.assertIn("github.ref_protected", ci.split("\n  publish-develop:", 1)[1])
+        self.assertNotIn("deployment: false", ci)
+        self.assertEqual(release.count("github.ref_protected"), 3)
+        self.assertIn("--draft --prerelease", release)
+        self.assertIn(".immutable", release)
+        self.assertEqual(promote.count("github.ref_protected"), 2)
+        self.assertIn("needs: validate", promote)
+        validation = promote.split("\n  update-latest:", 1)[0]
+        self.assertNotIn("environment:", validation)
+        self.assertNotIn("docker/login-action", validation)
+        self.assertIn("sha256sum -c", validation)
+        self.assertIn("--max-filesize", validation)
+        self.assertIn(".immutable == true", validation)
+        self.assertIn("imagetools inspect --format", promote)
+        self.assertIn("ulimit -v 524288", artifact)
+        self.assertIn("timeout 240s python3", artifact)
+
     def test_every_release_gate_runs_for_develop_and_integration(self):
         release = (WORKFLOWS / "release.yml").read_text()
         gates = re.search(r"for workflow in ([^;]+); do", release).group(1).split()

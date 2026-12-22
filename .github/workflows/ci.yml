@@ -18,6 +18,7 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: "[preparation] checkout the current branch"
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -60,6 +61,7 @@ jobs:
     name: build
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [test]
     steps:
       - name: "[preparation] checkout the current branch"
@@ -91,7 +93,9 @@ jobs:
           push: false
           load: false
           platforms: linux/amd64,linux/arm64
-          build-args: VERSION=${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            REVISION=${{ github.sha }}
           tags: ${{ env.IMAGE_NAME }}:pr-${{ github.event.pull_request.number }}
           outputs: type=oci,dest=/tmp/image.tar
 
@@ -101,14 +105,14 @@ jobs:
           name: pr-image
           path: /tmp/image.tar
           retention-days: 1
+          if-no-files-found: error
 
   publish-develop:
     name: publish develop image
-    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.event_name != 'pull_request' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop' && github.ref_protected && github.event_name != 'pull_request' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
-    environment:
-      name: portainerci
-      deployment: false
+    timeout-minutes: 30
+    environment: portainerci
     needs: [test]
     steps:
       - name: "[preparation] checkout the current branch"
@@ -144,7 +148,9 @@ jobs:
         with:
           push: true
           platforms: linux/amd64,linux/arm64
-          build-args: VERSION=${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            REVISION=${{ github.sha }}
           tags: portainerci/${{ env.IMAGE_NAME }}:develop
           sbom: true
           provenance: mode=max

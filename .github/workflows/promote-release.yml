@@ -16,58 +16,92 @@ env:
   IMAGE: portainer/d2k
 
 jobs:
-  update-latest:
-    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
+  validate:
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
-    environment: portainer
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      digest: ${{ steps.release.outputs.digest }}
+      source: ${{ steps.release.outputs.source }}
     steps:
-      - name: Verify release source and resolve its immutable image digest
+      - name: Validate immutable release and exact-source evidence without registry credentials
         id: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ${#TAG} -gt 128 || ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "::error::Invalid release tag"
             exit 1
           fi
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
-          if [[ "$latest" != "$TAG" ]]; then
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
+          if [[ "$(jq -er '.tag_name' <<<"$release")" != "$TAG" ]]; then
             echo "::notice::Not GitHub's current latest release"
             exit 0
           fi
+          jq -e '.immutable == true and .draft == false and .prerelease == false' <<<"$release" >/dev/null
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern d2k-release.json --dir "$RUNNER_TEMP"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          asset=$(jq -ce '[.assets[] | select(.name == "d2k-release.json")] | if length == 1 then .[0] else error("missing or ambiguous metadata") end |
+            select(.state == "uploaded" and (.id | type == "number") and (.size | type == "number") and .size > 0 and .size <= 16384 and (.digest | test("^sha256:[0-9a-f]{64}$")))' <<<"$release")
+          asset_id=$(jq -er '.id' <<<"$asset")
+          size=$(jq -er '.size' <<<"$asset")
+          hash=$(jq -er '.digest' <<<"$asset")
+          [[ "$asset_id" =~ ^[1-9][0-9]*$ && "$size" =~ ^[1-9][0-9]*$ && "$hash" =~ ^sha256:[0-9a-f]{64}$ ]]
+          metadata="$RUNNER_TEMP/d2k-release.json"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 30 --max-filesize "$size" -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -o "$metadata"
+          test "$(stat -c %s "$metadata")" = "$size"
+          printf '%s  %s\n' "${hash#sha256:}" "$metadata" | sha256sum -c -
           digest=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg tag "$TAG" \
             --arg version "${TAG#v}" --arg sha "$sha" --arg image "$IMAGE" '
             select(.schema == 1 and .repository == $repo and .tag == $tag and
               .version == $version and .source_sha == $sha and .image == $image) |
             .digest | select(test("^sha256:[0-9a-f]{64}$"))
-          ' "$RUNNER_TEMP/d2k-release.json")
+          ' "$metadata")
+          for workflow in forward-port-validation.yml forward-port-kind.yml forward-port-cilium.yml tls-bootstrap-kind.yml forward-port-compatibility.yml; do
+            runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f head_sha="$sha" -f branch=develop -f per_page=100)
+            jq -e --arg sha "$sha" '
+              [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "develop" and
+                (.event == "push" or .event == "workflow_dispatch"))] |
+              length > 0 and .[0].status == "completed" and .[0].conclusion == "success"
+            ' <<<"$runs" >/dev/null
+          done
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "source=$sha" >> "$GITHUB_OUTPUT"
 
+  update-latest:
+    needs: validate
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref_protected && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true' && needs.validate.outputs.digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: portainer
+    steps:
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
-        if: steps.release.outputs.digest != ''
       - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
-        if: steps.release.outputs.digest != ''
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-
-      - name: Recheck latest release and promote only the recorded digest
-        if: steps.release.outputs.digest != ''
+      - name: Recheck latest immutable release and promote only the verified digest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-          SOURCE: ${{ steps.release.outputs.source }}
-          DIGEST: ${{ steps.release.outputs.digest }}
+          SOURCE: ${{ needs.validate.outputs.source }}
+          DIGEST: ${{ needs.validate.outputs.digest }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')" = "$TAG"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${#TAG}" -le 128 && "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            jq -e --arg tag "$TAG" '.tag_name == $tag and .immutable == true and .draft == false and .prerelease == false' >/dev/null
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')" = "$SOURCE"
-          docker buildx imagetools inspect "$IMAGE@$DIGEST" >/dev/null
+          test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:${TAG#v}")" = "$DIGEST"
           docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:latest")" = "$DIGEST"

@@ -38,13 +38,19 @@ uid=$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')
 service=probe
 endpoint() {
   k -n "$NS" get endpointslices -l "kubernetes.io/service-name=$service" -o json |
-    jq -er --arg uid "$uid" '[.items[].endpoints[] | select(.targetRef.uid == $uid and .conditions.ready == true)] | length'
+    jq -er --arg uid "$uid" '
+      [.items[].endpoints[]? | select(.conditions.ready == true)] as $ready |
+      if any($ready[]; .targetRef.uid != $uid) then error("unexpected ready task identity")
+      else $ready | length end'
 }
 wait_endpoint() {
   local wanted=$1 deadline=$((SECONDS + 90))
   while (( SECONDS < deadline )); do
-    [[ "$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')" == "$uid" ]]
-    if [[ "$(endpoint)" == "$wanted" ]]; then return 0; fi
+    local current count
+    current=$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}') || return 1
+    [[ "$current" == "$uid" ]] || { echo "FAIL task identity changed" >&2; return 1; }
+    count=$(endpoint) || return 1
+    if [[ "$count" == "$wanted" ]]; then return 0; fi
     sleep 2
   done
   echo "FAIL expected $wanted ready endpoints for $uid" >&2

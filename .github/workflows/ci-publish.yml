@@ -83,7 +83,12 @@ jobs:
       - name: Validate outer ZIP and OCI layout
         env:
           TAG: ${{ steps.artifact.outputs.tag }}
-        run: python3 .github/ci/validate-oci-layout.py --zip "$RUNNER_TEMP/pr-artifact.zip" "$RUNNER_TEMP/pr-image-oci" "$TAG"
+        run: |
+          set -euo pipefail
+          # Bound parser CPU, memory and wall time; never execute the image.
+          ulimit -v 524288
+          ulimit -t 180
+          timeout 240s python3 .github/ci/validate-oci-layout.py --zip "$RUNNER_TEMP/pr-artifact.zip" "$RUNNER_TEMP/pr-image-oci" "$TAG"
       - name: Recheck current PR without publishing
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
