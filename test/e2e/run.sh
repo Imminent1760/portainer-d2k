@@ -451,16 +451,31 @@ down_removes_everything() { dc down -v && eventually 120 no_project_objects; }
 
 # --------------------------------------------------------------------- swarm
 
+service_container_labels() {
+  local id containers label
+  id=$(docker service inspect -f '{{.ID}}' e2e-svc) || return 1
+  [[ -n "$id" ]] || return 1
+  containers=$(docker ps -q --no-trunc --filter "label=com.docker.swarm.service.id=$id") || return 1
+  label=$(docker ps --no-trunc --filter label=com.docker.swarm.service.name=e2e-svc --format '{{.Label "com.docker.swarm.service.id"}}') || return 1
+  if [[ "$containers" =~ ^[0-9a-f]{64}$ && "$label" == "$id" ]]; then
+    return 0
+  fi
+  printf 'expected service ID=%q; matching containers=%q; service name label ID=%q\n' "$id" "$containers" "$label" >&2
+  return 1
+}
+
+service_container_labels_ready() {
+  # Task convergence and Docker container listing are separate API reads.
+  eventually 30 service_container_labels || service_container_labels
+}
+
 swarm_cases() {
   export DOCKER_HOST=$SWARM
   echo "== swarm ($SWARM)"
 
   check "info reports swarm active" bash -c '[ "$(docker info -f {{.Swarm.LocalNodeState}})" = active ]'
   check "service create converges" bash -c "perl -e 'alarm 120; exec @ARGV' docker service create --name e2e-svc nginx:alpine"
-  check "service container carries the service's labels" bash -c "
-    id=\$(docker service inspect -f {{.ID}} e2e-svc) &&
-    [ \"\$(docker ps -q --filter label=com.docker.swarm.service.id=\$id | wc -l | tr -d ' ')\" = 1 ] &&
-    [ \"\$(docker ps --filter label=com.docker.swarm.service.name=e2e-svc --format '{{.Label \"com.docker.swarm.service.id\"}}')\" = \"\$id\" ]"
+  check "service container carries the service's labels" service_container_labels_ready
   check "service task names its container" bash -c "
     [ \"\$(docker service ps -q e2e-svc | head -1 | xargs docker inspect --type task -f '{{.Status.ContainerStatus.ContainerID}}')\" = \"\$(docker ps -q --no-trunc --filter label=com.docker.swarm.service.name=e2e-svc)\" ]"
   check "service scale" bash -c "perl -e 'alarm 120; exec @ARGV' docker service scale e2e-svc=2 && [ \"\$(kubectl --context $CONTEXT -n d2k-swarm get deploy e2e-svc -o jsonpath={.spec.replicas})\" = 2 ]"

@@ -35,8 +35,9 @@ dk service ls
 k -n "$NS" rollout status deployment/probe --timeout=180s
 pod=$(k -n "$NS" get pod -l app=probe -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name] | if length == 1 then .[0] else empty end')
 uid=$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')
+service=probe
 endpoint() {
-  k -n "$NS" get endpointslices -l kubernetes.io/service-name=probe -o json |
+  k -n "$NS" get endpointslices -l "kubernetes.io/service-name=$service" -o json |
     jq -er --arg uid "$uid" '[.items[].endpoints[] | select(.targetRef.uid == $uid and .conditions.ready == true)] | length'
 }
 wait_endpoint() {
@@ -131,10 +132,19 @@ wait_endpoint 0
 [[ "$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')" == "$uid" ]]
 echo "PASS restored permissions and controller recovered unhealthy readiness without replacing restart-none task"
 
+# A failed restart-none task is terminal. Start a distinct task for this
+# fault instead of trying to revive the original task's monitor.
+original_uid=$uid
+service=partition-probe
+spec=$(jq -c --arg name "$service" '.Name = $name' <<<"$spec")
+curl -q -fsS --max-time 20 --cacert "$certs/ca.pem" --cert "$certs/cert.pem" --key "$certs/key.pem" -H 'Content-Type: application/json' --data "$spec" https://127.0.0.1:26785/services/create
+k -n "$NS" rollout status "deployment/$service" --timeout=180s
+pod=$(k -n "$NS" get pod -l "app=$service" -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name] | if length == 1 then .[0] else empty end')
+uid=$(k -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')
+[[ -n "$uid" && "$uid" != "$original_uid" ]]
+wait_endpoint 1
 # Partition only the daemon Pod's connection to the Kubernetes API, not the
 # workload or the test operator. The sandbox survives container restarts.
-k -n "$NS" exec "$pod" -c probe -- touch /tmp/ready
-wait_endpoint 1
 daemon=$(k -n "$NS" get pods -l d2k.portainer.io/component=daemon -o json | jq -er '[.items[] | select(.metadata.deletionTimestamp == null and any(.status.containerStatuses[]?; .name == "d2k" and .ready == true))] | if length == 1 then .[0] else empty end')
 daemon_name=$(jq -er '.metadata.name' <<<"$daemon")
 daemon_node=$(jq -er '.spec.nodeName' <<<"$daemon")
@@ -173,7 +183,7 @@ node_exec nsenter -t "$sandbox_pid" -n iptables -I OUTPUT 1 "${rule[@]}"
 partitioned=true
 node_exec nsenter -t "$sandbox_pid" -n iptables -C OUTPUT "${rule[@]}"
 if api_reachable; then echo "FAIL API partition did not block the daemon network namespace" >&2; exit 1; fi
-k -n "$NS" exec "$pod" -c probe -- rm /tmp/ready
+k -n "$NS" exec "$pod" -c "$service" -- rm /tmp/ready
 deadline=$((SECONDS + 90))
 withdrawn=false
 while (( SECONDS < deadline )); do

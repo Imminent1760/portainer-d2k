@@ -194,7 +194,10 @@ volume_cases() {
   known "d2k always reports Driver \"d2k\"; --filter driver=local never matches" "volume ls --filter driver=local finds a volume created with -d local" bash -c '[ -n "$(docker volume ls -q --filter driver=local --filter name=e2ev-1)" ]'
   check "volume inspect" bash -c '[ "$(docker volume inspect -f "{{.Name}} {{.Scope}}" e2ev-1)" = "e2ev-1 local" ]'
   known "README: volume prune answers 501" "volume prune" bash -c 'docker volume prune -f 2>&1 | grep -qv "not supported by d2k"'
-  check "volume rm -f" bash -c 'docker volume rm -f e2ev-1 >/dev/null && ! docker volume inspect e2ev-1 >/dev/null 2>&1'
+  check "volume rm -f" bash -c '
+    docker volume rm -f e2ev-1 &&
+    ! docker volume inspect e2ev-1 &&
+    remaining=$(docker volume ls -q --filter name=e2ev-1) && [ -z "$remaining" ]'
 }
 
 # ----------------------------------------------------------------- network

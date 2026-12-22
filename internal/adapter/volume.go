@@ -345,6 +345,11 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 		return fmt.Errorf("unable to delete PVC %q: %w", name, err)
 	}
 
+	// Kubernetes acknowledges deletion before PVC protection removes the claim.
+	// Do not report Docker removal complete while the original UID remains.
+	if !a.waitForPVCGone(ctx, pvc, volumeTerminationTimeout) {
+		return errdefs.Conflict(fmt.Errorf("volume %q is being deleted: try again once it is gone", name))
+	}
 	return nil
 }
 

@@ -354,3 +354,66 @@ func TestRemoveVolumeRefusesStoppedStatefulSetReference(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveVolumeWaitsForOriginalPVC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a, client := newTestAdapter(t)
+	if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: "data"}); err != nil {
+		t.Fatal(err)
+	}
+	pvcs := client.CoreV1().PersistentVolumeClaims(testNamespace)
+	pvc, err := pvcs.Get(ctx, "data", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gvr := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+	removed := make(chan error, 1)
+	client.PrependReactor("delete", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		terminating := pvc.DeepCopy()
+		now := metav1.Now()
+		terminating.DeletionTimestamp = &now
+		if err := client.Tracker().Update(gvr, terminating, testNamespace); err != nil {
+			return true, nil, err
+		}
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			removed <- client.Tracker().Delete(gvr, testNamespace, pvc.Name)
+		}()
+		return true, nil, nil
+	})
+	if err := a.RemoveVolume(ctx, "data"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("removal returned before the original PVC disappeared")
+	}
+	if _, err := a.InspectVolume(ctx, "data"); !errdefs.IsNotFound(err) {
+		t.Fatalf("volume remains visible after successful removal: %v", err)
+	}
+}
+
+func TestRemoveVolumeDoesNotClaimPendingDeletionSucceeded(t *testing.T) {
+	original := volumeTerminationTimeout
+	volumeTerminationTimeout = 30 * time.Millisecond
+	defer func() { volumeTerminationTimeout = original }()
+	ctx := context.Background()
+	a, client := newTestAdapter(t)
+	if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: "data"}); err != nil {
+		t.Fatal(err)
+	}
+	client.PrependReactor("delete", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	if err := a.RemoveVolume(ctx, "data"); !errdefs.IsConflict(err) {
+		t.Fatalf("unconfirmed PVC deletion returned %v, want conflict", err)
+	}
+	if _, err := a.InspectVolume(ctx, "data"); err != nil {
+		t.Fatal(err)
+	}
+}
