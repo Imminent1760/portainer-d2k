@@ -17,6 +17,18 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("secrets.", build)
         self.assertNotIn("docker/login-action", build)
 
+    def test_pr_artifacts_have_no_publication_or_write_authority(self):
+        content = (WORKFLOWS / "ci-publish.yml").read_text()
+        self.assertIn("ref: ${{ github.workflow_sha }}", content)
+        self.assertIn("matchArtifact", content)
+        self.assertIn("--max-filesize", content)
+        self.assertIn("sha256sum -c", content)
+        self.assertIn("validate-oci-layout.py --zip", content)
+        for forbidden in ("environment:", "packages: write", "contents: write",
+                          "pull-requests: write", "id-token: write", "docker/login-action",
+                          "download-artifact@", "imagetools create", "secrets."):
+            self.assertNotIn(forbidden, content)
+
     def test_every_release_gate_runs_for_develop_and_integration(self):
         release = (WORKFLOWS / "release.yml").read_text()
         gates = re.search(r"for workflow in ([^;]+); do", release).group(1).split()

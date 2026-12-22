@@ -1,4 +1,5 @@
-name: ci-publish
+# External PR images are validated, never published automatically.
+name: ci-pr-artifact-validation
 
 on:
   workflow_run:
@@ -7,47 +8,39 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 concurrency:
-  group: pr-publish-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  group: pr-artifact-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
-env:
-  REGISTRY: portainerci
-  IMAGE_NAME: d2k
-
 jobs:
-  publish-images:
+  validate-image:
     if: >-
-      github.repository == 'portainer/d2k' &&
+      ((github.repository == 'portainer/d2k' && github.repository_id == '1195591945') ||
+      (github.repository == 'Imminent1760/portainer-d2k' && github.repository_id == '1400668502')) &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    environment:
-      name: portainerci
-      deployment: false
-    outputs:
-      number: ${{ steps.pr.outputs.number }}
-      tag: ${{ steps.pr.outputs.tag }}
+    timeout-minutes: 15
     steps:
-      # Use the workflow's own trusted revision, never the PR checkout.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Bind run to the current pull request
-        id: pr
+      - name: Bind artifact to the current PR and trusted workflow
+        id: artifact
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
           script: |
+            const path = require('node:path');
+            const { matchPR, matchArtifact } = require(path.join(process.env.GITHUB_WORKSPACE, '.github/ci/pr-artifact.js'));
             const run = context.payload.workflow_run;
             const { owner, repo } = context.repo;
+            const repositoryId = context.payload.repository.id;
             const { data: workflow } = await github.rest.actions.getWorkflow({owner, repo, workflow_id: 'ci.yml'});
-            if (run.workflow_id !== workflow.id || run.event !== 'pull_request' || run.conclusion !== 'success' || !run.head_repository) {
+            if (run.workflow_id !== workflow.id || !run.head_repository || !run.head_branch) {
               throw new Error('Unexpected workflow run identity');
             }
             const pulls = await github.paginate(github.rest.pulls.list, {
@@ -55,79 +48,51 @@ jobs:
               head: run.head_repository.owner.login + ':' + run.head_branch,
               per_page: 100,
             });
-            const matches = pulls.filter(p => p.head.repo?.id === run.head_repository.id &&
-              p.head.sha === run.head_sha && p.base.repo.id === context.payload.repository.id);
-            if (matches.length !== 1) throw new Error('Run does not identify one current open PR');
-            const number = matches[0].number;
-            if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid PR number');
-            core.setOutput('number', String(number));
-            core.setOutput('tag', 'pr-' + number);
+            const pr = matchPR(run, workflow.id, repositoryId, pulls);
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner, repo, run_id: run.id, name: 'pr-image', per_page: 100,
+            });
+            const artifact = matchArtifact(run, repositoryId, artifacts);
+            core.setOutput('number', String(pr.number));
+            core.setOutput('tag', 'pr-' + pr.number);
+            core.setOutput('id', String(artifact.id));
+            core.setOutput('size', String(artifact.size_in_bytes));
+            core.setOutput('digest', artifact.digest);
 
-      - name: Download untrusted PR image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: pr-image
-          path: ${{ runner.temp }}/pr-artifact
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Validate and extract OCI layout without registry credentials
+      - name: Download bounded artifact without automatic extraction
         env:
-          TAG: ${{ steps.pr.outputs.tag }}
-        run: python3 .github/ci/validate-oci-layout.py "$RUNNER_TEMP/pr-artifact/image.tar" "$RUNNER_TEMP/pr-image-oci" "$TAG"
-
-      - name: Set up buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
-
-      - name: Recheck current PR head before publication
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.artifact.outputs.id }}
+          EXPECTED_SIZE: ${{ steps.artifact.outputs.size }}
+          DIGEST: ${{ steps.artifact.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_SIZE" =~ ^[1-9][0-9]*$ ]]
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          archive="$RUNNER_TEMP/pr-artifact.zip"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --max-time 300 \
+            --max-filesize "$EXPECTED_SIZE" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" \
+            -o "$archive"
+          test "$(stat -c %s "$archive")" = "$EXPECTED_SIZE"
+          printf '%s  %s\n' "${DIGEST#sha256:}" "$archive" | sha256sum -c -
+      - name: Validate outer ZIP and OCI layout
+        env:
+          TAG: ${{ steps.artifact.outputs.tag }}
+        run: python3 .github/ci/validate-oci-layout.py --zip "$RUNNER_TEMP/pr-artifact.zip" "$RUNNER_TEMP/pr-image-oci" "$TAG"
+      - name: Recheck current PR without publishing
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_NUMBER: ${{ steps.artifact.outputs.number }}
         with:
           script: |
+            const path = require('node:path');
+            const { matchPR } = require(path.join(process.env.GITHUB_WORKSPACE, '.github/ci/pr-artifact.js'));
             const run = context.payload.workflow_run;
             const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.PR_NUMBER)});
-            if (pr.state !== 'open' || pr.base.ref !== 'develop' || pr.head.repo?.id !== run.head_repository.id || pr.head.sha !== run.head_sha) {
-              throw new Error('PR head changed; refusing stale image publication');
-            }
-
-      - name: Log in to PR-only registry
-        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-
-      - name: Publish validated OCI layout (never run the image)
-        env:
-          TAG: ${{ steps.pr.outputs.tag }}
-        run: |
-          docker buildx imagetools create \
-            --tag "$REGISTRY/$IMAGE_NAME:$TAG" \
-            "oci-layout://$RUNNER_TEMP/pr-image-oci:$TAG"
-
-  comment:
-    needs: publish-images
-    if: github.repository == 'portainer/d2k'
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-    steps:
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
-        env:
-          PR_NUMBER: ${{ needs.publish-images.outputs.number }}
-          TAG: ${{ needs.publish-images.outputs.tag }}
-        with:
-          script: |
-            const prNumber = Number(process.env.PR_NUMBER);
-            const run = context.payload.workflow_run;
-            const { data: pr } = await github.rest.pulls.get({...context.repo, pull_number: prNumber});
-            if (pr.state !== 'open' || pr.head.sha !== run.head_sha || pr.head.repo?.id !== run.head_repository.id) return;
-            const marker = '<!-- ci-publish-image-comment -->';
-            const body = marker + '\n> [!NOTE]\n> PR image published: `' + process.env.REGISTRY + '/' + process.env.IMAGE_NAME + ':' + process.env.TAG + '`\n> Source: `' + run.head_sha + '`';
-            const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: prNumber});
-            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
-            } else {
-              await github.rest.issues.createComment({...context.repo, issue_number: prNumber, body});
-            }
+            matchPR(run, run.workflow_id, context.payload.repository.id, [pr]);
+            core.notice('Artifact identity and structure validated; no image was published.');

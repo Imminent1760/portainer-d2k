@@ -17,7 +17,7 @@ env:
 
 jobs:
   update-latest:
-    if: github.repository == 'portainer/d2k'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: portainer
     steps:

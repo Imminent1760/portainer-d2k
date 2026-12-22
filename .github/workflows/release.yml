@@ -20,7 +20,7 @@ env:
 
 jobs:
   validate:
-    if: github.repository == 'portainer/d2k' && github.ref == 'refs/heads/develop'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,7 +92,7 @@ jobs:
 
   publish-images:
     needs: validate
-    if: github.repository == 'portainer/d2k'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945' && vars.D2K_UPSTREAM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: portainer
     outputs:
@@ -123,7 +123,7 @@ jobs:
 
   create-release:
     needs: [validate, publish-images]
-    if: github.repository == 'portainer/d2k'
+    if: github.repository == 'portainer/d2k' && github.repository_id == '1195591945'
     runs-on: ubuntu-latest
     permissions:
       contents: write
