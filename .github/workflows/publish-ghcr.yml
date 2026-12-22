@@ -1,16 +1,12 @@
-name: publish-ghcr
+name: ghcr-release-preflight
 
 on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Image tag to publish"
+        description: "Candidate image version (build only; never publishes)"
         required: true
         default: "1.2.3-kit.netiso.5"
-  push:
-    branches: [develop]
-    paths:
-      - "release/ghcr-image-tag.txt"
 
 concurrency:
   group: publish-ghcr
@@ -18,19 +14,22 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  validate-and-publish:
+  validate-and-build:
+    if: github.repository == 'Imminent1760/portainer-d2k' && github.repository_id == '1400668502' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
+          cache: false
           go-version-file: go.mod
 
       - name: Validate source
@@ -62,40 +61,31 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
-      - name: Log in to GHCR
-        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Resolve and validate release tag
         id: release
         shell: bash
+        env:
+          TAG: ${{ inputs.image_tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            tag='${{ inputs.image_tag }}'
-          else
-            tag="$(tr -d '[:space:]' < release/ghcr-image-tag.txt)"
-          fi
-          if [[ ! "$tag" =~ ^[0-9]+.[0-9]+.[0-9]+-kit.netiso.[0-9]+$ ]]; then
-            echo "::error::Invalid hardened d2k release tag: $tag"
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-kit\.netiso\.[0-9]+$ || ${#TAG} -gt 128 ]]; then
+            echo "::error::Invalid candidate version"
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build and publish
+      - name: Build candidate without publication
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
-          push: true
+          push: false
           platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ steps.release.outputs.tag }}
             REVISION=${{ github.sha }}
-          tags: ghcr.io/proponent-8247/portainer-d2k:${{ steps.release.outputs.tag }}
+          tags: d2k:${{ steps.release.outputs.tag }}
           sbom: true
           provenance: mode=max
 
-      - name: Verify published manifest
-        run: docker buildx imagetools inspect "ghcr.io/proponent-8247/portainer-d2k:${{ steps.release.outputs.tag }}"
+      - name: Record preflight result
+        run: echo 'Candidate built without publication; registry destination and exact integration gates remain unapproved.'
